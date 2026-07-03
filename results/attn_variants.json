@@ -1,0 +1,30 @@
+[
+  {
+    "variant": "MHA",
+    "n_kv_heads": 32,
+    "kv_mb": 256.0,
+    "ms": 0.3239,
+    "speedup": 1.0
+  },
+  {
+    "variant": "GQA-8",
+    "n_kv_heads": 8,
+    "kv_mb": 64.0,
+    "ms": 0.0982,
+    "speedup": 3.3
+  },
+  {
+    "variant": "GQA-4",
+    "n_kv_heads": 4,
+    "kv_mb": 32.0,
+    "ms": 0.0672,
+    "speedup": 4.82
+  },
+  {
+    "variant": "MQA",
+    "n_kv_heads": 1,
+    "kv_mb": 8.0,
+    "ms": 0.0468,
+    "speedup": 6.92
+  }
+]

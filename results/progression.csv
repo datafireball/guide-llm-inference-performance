@@ -7,3 +7,14 @@ module,label,throughput_tok_s,total_tok_s,ttft_ms,tpot_ms,itl_p50_ms,itl_p90_ms,
 03-compile-cudagraphs,compile-default,251.03,249.4,10.18,3.984,3.988,4.392,5.894,200,1,334.3,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + torch.compile(fullgraph)
 03-compile-cudagraphs,compile-default,231.73,229.7,11.94,4.315,4.198,5.242,6.25,200,1,334.3,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + torch.compile(fullgraph)
 03-compile-cudagraphs,compile-cudagraphs,727.65,701.72,11.53,1.374,1.327,1.446,1.972,200,1,267.7,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + reduce-overhead (CUDA graphs)
+04-flash-attention,attn-eager,111.86,111.64,11.72,8.94,8.897,9.717,10.65,200,1,300.0,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,"512-token prompt prefill + decode, eager"
+04-flash-attention,attn-sdpa,126.59,126.54,9.21,7.9,7.625,8.347,9.489,200,1,300.0,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,"512-token prompt prefill + decode, sdpa"
+08-speculative-decoding,target-alone,47.84,47.78,23.0,20.905,20.774,21.395,23.631,96,1,1661.6,cuda,float16,gpt2-large,3,NVIDIA GeForce RTX 3090,"kv-cache decode, no speculation"
+08-speculative-decoding,speculative-k4,70.98,69.72,39.83,14.088,0.0,0.0,0.0,97,1,1681.9,cuda,float16,gpt2-large+distilgpt2,3,NVIDIA GeForce RTX 3090,"greedy spec decode, k=4, mean accepted/pass=0.00"
+07-batching-paged-vllm,toy-sequential,101.8,101.8,10145.8,0.0,0.0,0.0,0.0,2256,1,0.0,cuda,float16,gpt2 (toy engine),1,NVIDIA GeForce RTX 3090,32 mixed-len requests; TTFT p99 21015.1 ms
+07-batching-paged-vllm,toy-static-8,195.2,195.2,5250.0,0.0,0.0,0.0,0.0,2256,8,0.0,cuda,float16,gpt2 (toy engine),1,NVIDIA GeForce RTX 3090,32 mixed-len requests; TTFT p99 8581.2 ms
+07-batching-paged-vllm,toy-continuous-8,204.8,204.8,3398.9,0.0,0.0,0.0,0.0,2256,8,0.0,cuda,float16,gpt2 (toy engine),1,NVIDIA GeForce RTX 3090,32 mixed-len requests; TTFT p99 8685.4 ms
+07-batching-paged-vllm,toy-continuous-16,218.8,218.8,1076.1,0.0,0.0,0.0,0.0,2256,16,0.0,cuda,float16,gpt2 (toy engine),1,NVIDIA GeForce RTX 3090,32 mixed-len requests; TTFT p99 6504.3 ms
+05-quantization,quant-fp16,46.6,46.57,23.23,21.461,21.522,22.337,23.283,128,1,1509.2,cuda,fp16,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
+05-quantization,quant-int8,11.26,11.23,122.09,88.782,89.711,99.948,104.835,128,1,836.8,cuda,int8,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
+05-quantization,quant-nf4,29.86,29.82,42.65,33.491,32.49,37.044,38.943,128,1,566.5,cuda,nf4,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"

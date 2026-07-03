@@ -1,0 +1,13 @@
+{
+  "cpu": {
+    "bandwidth_gb_s": 24.5,
+    "matmul_tflops_fp32": 0.73
+  },
+  "cuda": {
+    "name": "NVIDIA GeForce RTX 3090",
+    "bandwidth_gb_s": 834.2,
+    "matmul_tflops_fp16": 67.4,
+    "matmul_tflops_fp32": 24.2,
+    "kernel_launch_us": 11.56
+  }
+}
