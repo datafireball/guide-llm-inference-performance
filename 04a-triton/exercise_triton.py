@@ -24,11 +24,15 @@ def softmax_kernel_ex(x_ptr, out_ptr, n_cols, stride, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < n_cols
-    # 1. load the row (use other=-inf for masked lanes — why -inf?)
-    # 2. subtract the row max (why?)
-    # 3. exp, sum, divide
-    # 4. store with the same mask
-    raise NotImplementedError  # ~4 lines; delete this line when done
+    # Load with other=-inf so masked lanes contribute exp(-inf)=0 to the sum
+    # and can never win the max — they're mathematically invisible.
+    x = tl.load(x_ptr + row * stride + offs, mask=mask, other=float("-inf"))
+    # Subtract the row max first: exp(88.7) overflows fp32, but softmax is
+    # shift-invariant, so exp(x - max) is exact AND safe (all args <= 0).
+    x = x - tl.max(x, axis=0)
+    num = tl.exp(x)
+    # One HBM read + one write for the whole 5-op chain — that's the fusion win.
+    tl.store(out_ptr + row * stride + offs, num / tl.sum(num, axis=0), mask=mask)
 
 
 def softmax_ex(x: torch.Tensor) -> torch.Tensor:
@@ -86,7 +90,18 @@ def fa_fwd_kernel_ex(Q, K, V, O, sm_scale,
         # Derive it on paper first: softmax(x) computed in chunks, where each
         # chunk may raise the max. If you can write these lines from memory,
         # you understand FlashAttention better than most people who cite it.
-        raise NotImplementedError
+        #
+        # Everything accumulated so far was scaled by exp(-m_i). If this tile
+        # raises the max to m_new, the old terms are too big by
+        # exp(m_i - m_new) = alpha < 1 — multiply acc and l_i by alpha and the
+        # running sums are as if we'd known m_new from the start. That single
+        # rescale is why the [N, N] matrix never has to exist.
+        m_new = tl.maximum(m_i, tl.max(qk, 1))     # per-row max incl. this tile
+        alpha = tl.exp(m_i - m_new)                # correction for the past
+        p = tl.exp(qk - m_new[:, None])            # tile's unnormalized weights
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        l_i = l_i * alpha + tl.sum(p, 1)           # denominator, same rescale
+        m_i = m_new
         # ------------------------------------------------------------------
 
     acc = acc / l_i[:, None]

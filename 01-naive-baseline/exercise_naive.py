@@ -19,6 +19,17 @@ def naive_generate_ex(model, prompt_ids, new_tokens: int):
       which position's logits predict the next token?
       torch.cat([seq, next_id], dim=1) grows the sequence.
     """
-    import torch  # noqa: F401
+    import torch
 
-    raise NotImplementedError("your turn: ~6 lines")
+    seq = prompt_ids.clone()
+    with torch.no_grad():                       # inference only — no autograd graph
+        for _ in range(new_tokens):
+            # No cache: the model re-processes the ENTIRE sequence every step.
+            # Step i costs O(prompt+i) — total work is quadratic in output length.
+            out = model(seq, use_cache=False)
+            # logits is [batch, seq_len, vocab]. Only the LAST position's row
+            # predicts the next token; the other seq_len-1 rows are recomputed
+            # each step just to be thrown away. That waste is what Module 2 fixes.
+            nxt = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            seq = torch.cat([seq, nxt], dim=1)  # grow the sequence by one id
+    return seq
