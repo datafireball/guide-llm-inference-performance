@@ -1,0 +1,9 @@
+{
+  "presets": [
+    { "label": "RTX 3090 · GPT-2 124M fp16", "params_b": 0.124, "bytes_per_param": 2, "bandwidth_gbs": 936, "tflops": 71 },
+    { "label": "RTX 3090 · Llama-3-8B fp16", "params_b": 8, "bytes_per_param": 2, "bandwidth_gbs": 936, "tflops": 71 },
+    { "label": "A100 80GB · Llama-3-8B fp16", "params_b": 8, "bytes_per_param": 2, "bandwidth_gbs": 2039, "tflops": 312 },
+    { "label": "H100 SXM · Llama-3-70B fp16", "params_b": 70, "bytes_per_param": 2, "bandwidth_gbs": 3350, "tflops": 990 }
+  ],
+  "default_index": 1
+}

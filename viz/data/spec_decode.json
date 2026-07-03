@@ -1,0 +1,16 @@
+{
+  "k": 4,
+  "mean_accept_per_pass": 3.88,
+  "draft_model": "gpt2-small (draft)",
+  "target_model": "gpt2-large (target)",
+  "rounds": [
+    { "proposed": ["The", "quick", "brown", "dog"],       "accepted": 3, "bonus": "fox" },
+    { "proposed": ["jumps", "over", "a", "fence"],         "accepted": 2, "bonus": "the" },
+    { "proposed": ["lazy", "dog", "while", "the"],         "accepted": 4, "bonus": "sun" },
+    { "proposed": ["sets", "slowly", "behind", "the"],     "accepted": 4, "bonus": "distant" },
+    { "proposed": ["hills", ",", "and", "birds"],          "accepted": 1, "bonus": "mountains" },
+    { "proposed": ["as", "the", "river", "flows"],         "accepted": 4, "bonus": "quietly" },
+    { "proposed": ["through", "the", "green", "valley"],   "accepted": 3, "bonus": "wide" },
+    { "proposed": ["toward", "the", "open", "sea"],        "accepted": 2, "bonus": "distant" }
+  ]
+}

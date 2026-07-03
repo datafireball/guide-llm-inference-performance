@@ -1,0 +1,231 @@
+<!-- flash_tiling — FlashAttention avoids materializing the N×N score matrix.
+     Contract: window.VIZ_DATA = { seq_len:int, tile:int, head_dim:int }
+     NAIVE  : writes+reads the full N×N scores in HBM -> O(N²) memory traffic.
+     FLASH  : streams K/V tiles through on-chip SRAM against the current Q tile,
+              computing softmax ONLINE (running max m, running sum l) so the N×N
+              matrix never leaves the chip -> O(N) HBM traffic, bit-exact result.
+     HBM=role-memory, on-chip SRAM=role-cache, Q tile=role-compute, K/V tile=series-5. -->
+
+<div class="viz-root">
+  <p class="viz-title">FlashAttention: tile through SRAM instead of materializing N×N in HBM</p>
+  <p class="viz-sub">Naive attention writes the whole <b>N×N</b> score matrix to HBM and reads it back —
+    traffic grows like <b>N²</b>. Flash keeps a Q tile and one K/V tile in fast <b>SRAM</b>, updates a
+    running max <span class="viz-mono">m</span> and sum <span class="viz-mono">l</span> as tiles stream by,
+    and never stores the big matrix — traffic grows like <b>N</b>.
+    <span class="viz-kbd">Step</span>/<span class="viz-kbd">Play</span> to stream tiles; drag <b>N</b> to watch the gap explode.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="tileReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:100px">
+  </div>
+
+  <div class="viz-controls">
+    <label class="viz-readout" for="nSlider">seq&nbsp;len&nbsp;N</label>
+    <input type="range" id="nSlider" min="256" max="4096" step="128" value="1024" style="flex:1;min-width:140px">
+    <span class="viz-readout" id="nReadout"></span>
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-memory)"></i>N×N scores in HBM</span>
+    <span><i class="viz-swatch" style="background:var(--role-cache)"></i>on-chip SRAM (never spilled)</span>
+    <span><i class="viz-swatch" style="background:var(--role-compute)"></i>Q tile</span>
+    <span><i class="viz-swatch" style="background:var(--series-5)"></i>K/V tile (streamed)</span>
+  </div>
+
+  <div class="viz-row">
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-recompute)">✗ Naive — full N×N materialized in HBM</div>
+      <svg id="svgNaive" width="100%" height="230" role="img" aria-label="naive N by N score matrix in HBM"></svg>
+      <div class="viz-stats">
+        <div class="viz-stat"><div class="v viz-mono" id="naiveBytes" style="color:var(--role-memory)">0</div><div class="k">HBM traffic ∝ N²</div></div>
+      </div>
+    </div>
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-cache)">✓ Flash — tiles stream through SRAM</div>
+      <svg id="svgFlash" width="100%" height="230" role="img" aria-label="flash attention tiling through SRAM"></svg>
+      <div class="viz-stats">
+        <div class="viz-stat"><div class="v viz-mono" id="flashBytes" style="color:var(--role-cache)">0</div><div class="k">HBM traffic ∝ N</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="viz-stats" style="margin-top:4px">
+    <div class="viz-stat"><div class="v viz-mono" id="statN">0</div><div class="k">seq len N</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="statTiles">0</div><div class="k">tiles (Tr×Tc)</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="statRatio" style="color:var(--success-text)">0×</div><div class="k">less HBM traffic</div></div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:8px">
+    On-chip: <span class="viz-mono" id="mlReadout">m = -, l = -</span>. Each K/V tile rescales the running sum by
+    <span class="viz-mono">exp(m_old − m_new)</span> so the final softmax is exact without ever storing an N×N matrix.
+    The saving is the whole orange block on the left.</p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const T = D.tile || 128;
+  const d = D.head_dim || 64;
+  const svgN = document.getElementById('svgNaive');
+  const svgF = document.getElementById('svgFlash');
+  const tip  = document.getElementById('tip');
+  const scrub = document.getElementById('scrub');
+  const nSlider = document.getElementById('nSlider');
+  nSlider.step = T; nSlider.value = D.seq_len || 1024;
+
+  let N = +nSlider.value;
+  let nT = Math.max(1, Math.round(N / T));   // tiles per axis
+  let step = 0, timer = null;                 // step over (qi,kj) pairs
+  const totalSteps = () => nT * nT;
+
+  const rnd = (a,b) => { const s = Math.sin(a*127.1 + b*311.7)*43758.5453; return s - Math.floor(s); };
+  // online-softmax recurrence for the current Q tile, up to current kj (inclusive)
+  function stats(qi, kj) {
+    let m = -Infinity, l = 0;
+    for (let j=0; j<=kj; j++) {
+      const bm = -0.5 + 4.0*rnd(qi, j);              // block max score
+      const bl = T * (0.3 + 0.6*rnd(qi+9, j+5));     // block exp-sum (pre-rescale)
+      const mNew = Math.max(m, bm);
+      l = l * Math.exp(m - mNew) + bl * Math.exp(bm - mNew);
+      m = mNew;
+    }
+    return {m, l};
+  }
+
+  function fmtBytes(b){
+    if (b >= 1e9) return (b/1e9).toFixed(2)+' GB';
+    if (b >= 1e6) return (b/1e6).toFixed(1)+' MB';
+    if (b >= 1e3) return (b/1e3).toFixed(0)+' KB';
+    return b+' B';
+  }
+
+  function drawNaive(qi, kj) {
+    const w = svgN.clientWidth || 300, H = 230;
+    const S = Math.min(w-30, H-40), x0 = 8, y0 = 26;
+    const c = S / nT;
+    let h = `<text x="${x0}" y="16" style="font-size:10.5px;fill:var(--text-muted)">K/V positions → (all ${N} kept)</text>`;
+    for (let r=0; r<nT; r++) for (let col=0; col<nT; col++) {
+      const active = (r===qi && col===kj);
+      const inRow = r===qi, inCol = col===kj;
+      const op = active ? 1 : (inRow||inCol) ? 0.6 : 0.32;
+      h += `<rect x="${x0+col*c}" y="${y0+r*c}" width="${Math.max(1,c-0.7)}" height="${Math.max(1,c-0.7)}" `
+         + `fill="var(--role-memory)" fill-opacity="${op}" `
+         + (active ? `stroke="var(--text-primary)" stroke-width="1.4"` : '') + `></rect>`;
+    }
+    // bracket showing it all lives in HBM
+    h += `<text x="${x0}" y="${y0+S+16}" style="font-size:10.5px;fill:var(--role-memory)">`
+       + `${N}×${N} = ${(N*N).toLocaleString()} scores written+read in HBM</text>`;
+    svgN.innerHTML = h;
+    // hover
+    svgN.onmousemove = (e) => {
+      tip.style.opacity = 1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px';
+      tip.textContent = `Naive stores every score in HBM: ${(N*N).toLocaleString()} entries`;
+    };
+    svgN.onmouseleave = () => tip.style.opacity = 0;
+  }
+
+  function drawFlash(qi, kj, st) {
+    const w = svgF.clientWidth || 300, H = 230;
+    let h = '';
+    // K/V tile strip along top
+    const kvY = 24, kvX0 = 70, kvW = Math.min(16, (w-90)/nT - 2);
+    h += `<text x="8" y="16" style="font-size:10.5px;fill:var(--series-5)">K/V tiles (stream from HBM →)</text>`;
+    for (let j=0;j<nT;j++){
+      const done = j < kj, cur = j === kj;
+      const x = kvX0 + j*(kvW+2);
+      h += `<rect class="ftile" data-tip="K/V tile ${j+1}/${nT}" x="${x}" y="${kvY}" width="${kvW}" height="14" rx="2" `
+         + `fill="var(--series-5)" fill-opacity="${cur?1:done?0.85:0.3}" `
+         + (cur?`stroke="var(--text-primary)" stroke-width="1.2"`:'') + `></rect>`;
+    }
+    // Q tiles column on the left
+    const qX = 20, qY0 = 54, qH = Math.min(20, (H-70)/nT - 2);
+    h += `<text x="8" y="48" style="font-size:10.5px;fill:var(--role-compute)">Q tiles ↓</text>`;
+    for (let i=0;i<nT;i++){
+      const cur = i===qi, done = i<qi;
+      const y = qY0 + i*(qH+2);
+      h += `<rect class="ftile" data-tip="Q tile ${i+1}/${nT}" x="${qX}" y="${y}" width="26" height="${qH}" rx="2" `
+         + `fill="var(--role-compute)" fill-opacity="${cur?1:done?0.4:0.5}" `
+         + (cur?`stroke="var(--text-primary)" stroke-width="1.2"`:'') + `></rect>`;
+    }
+    // SRAM box (center)
+    const bx = Math.max(150, w*0.42), by = 84, bw = Math.min(150, w-bx-16), bh = 96;
+    h += `<rect x="${bx}" y="${by}" width="${bw}" height="${bh}" rx="8" fill="var(--role-cache)" fill-opacity="0.16" stroke="var(--role-cache)" stroke-width="1.4"></rect>`;
+    h += `<text x="${bx+bw/2}" y="${by+18}" text-anchor="middle" style="font-size:11px;font-weight:650;fill:var(--role-cache)">on-chip SRAM</text>`;
+    h += `<text x="${bx+bw/2}" y="${by+36}" text-anchor="middle" class="viz-mono" style="font-size:11px;fill:var(--text-primary)">Sᵢⱼ = Qᵢ Kⱼᵀ</text>`;
+    // mini score block inside SRAM (T×T, downsampled to 6×6)
+    const g = 6, cs = 7, gx = bx+bw/2 - g*cs/2, gy = by+44;
+    for (let r=0;r<g;r++) for (let col=0;col<g;col++){
+      const v = rnd(qi*7+r, kj*7+col);
+      h += `<rect x="${gx+col*cs}" y="${gy+r*cs}" width="${cs-1}" height="${cs-1}" fill="var(--role-cache)" fill-opacity="${0.25+0.6*v}"></rect>`;
+    }
+    // arrows into SRAM
+    h += `<line x1="${qX+26}" y1="${qY0+qi*(qH+2)+qH/2}" x2="${bx}" y2="${by+bh/2}" stroke="var(--role-compute)" stroke-width="1.4" marker-end="url(#ah)"></line>`;
+    h += `<line x1="${kvX0+kj*(kvW+2)+kvW/2}" y1="${kvY+14}" x2="${bx+bw/2}" y2="${by}" stroke="var(--series-5)" stroke-width="1.4" marker-end="url(#ah)"></line>`;
+    // output accumulator on right
+    const oX = w-30, oY0 = 54;
+    h += `<line x1="${bx+bw}" y1="${by+bh/2}" x2="${oX}" y2="${oY0+qi*(qH+2)+qH/2}" stroke="var(--role-compute)" stroke-width="1.4" marker-end="url(#ah)"></line>`;
+    h += `<text x="${oX-2}" y="48" text-anchor="end" style="font-size:10.5px;fill:var(--text-muted)">O ↓</text>`;
+    for (let i=0;i<nT;i++){
+      const y = oY0 + i*(qH+2), filled = i<qi || (i===qi && kj===nT-1);
+      h += `<rect x="${oX-4}" y="${y}" width="26" height="${qH}" rx="2" fill="var(--role-compute)" fill-opacity="${filled?0.85:0.15}" stroke="var(--border)"></rect>`;
+    }
+    // arrowhead def
+    h += `<defs><marker id="ah" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto">`
+       + `<path d="M0,0 L6,3 L0,6 Z" fill="var(--text-muted)"></path></marker></defs>`;
+    // running stats
+    h += `<text x="${bx+bw/2}" y="${by+bh+16}" text-anchor="middle" class="viz-mono" style="font-size:11px;fill:var(--text-secondary)">`
+       + `m=${st.m===-Infinity?'−∞':st.m.toFixed(2)}  l=${st.l.toFixed(1)}</text>`;
+    svgF.innerHTML = h;
+    svgF.querySelectorAll('.ftile').forEach(el => {
+      el.addEventListener('mousemove', e => { tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px';
+        tip.style.top=(e.clientY+12)+'px'; tip.textContent = el.dataset.tip; });
+      el.addEventListener('mouseleave', () => tip.style.opacity=0);
+    });
+  }
+
+  function recompute() {
+    N = +nSlider.value;
+    nT = Math.max(1, Math.round(N / T));
+    scrub.max = totalSteps() - 1;
+    if (step > totalSteps()-1) step = 0;
+  }
+
+  function render() {
+    const qi = Math.floor(step / nT), kj = step % nT;
+    const st = stats(qi, kj);
+    drawNaive(qi, kj);
+    drawFlash(qi, kj, st);
+    // byte counters (fp16 = 2 bytes)
+    const naiveBytes = 4*N*N + 8*N*d;   // N×N written+read (4N²) + Q,K,V,O io
+    const flashBytes = 8*N*d;           // only Q,K,V,O io — scores stay on chip -> ∝ N
+    document.getElementById('naiveBytes').textContent = fmtBytes(naiveBytes);
+    document.getElementById('flashBytes').textContent = fmtBytes(flashBytes);
+    document.getElementById('statN').textContent = N.toLocaleString();
+    document.getElementById('statTiles').textContent = nT + '×' + nT;
+    document.getElementById('statRatio').textContent = (naiveBytes/flashBytes).toFixed(1) + '×';
+    document.getElementById('nReadout').textContent = 'N = ' + N;
+    document.getElementById('tileReadout').textContent = `Q tile ${qi+1}/${nT} · K/V tile ${kj+1}/${nT}`;
+    document.getElementById('mlReadout').textContent =
+      `m = ${st.m===-Infinity?'−∞':st.m.toFixed(2)}, l = ${st.l.toFixed(1)}`;
+    scrub.value = step;
+  }
+
+  function stop(){ if(timer){clearInterval(timer); timer=null;
+    document.getElementById('play').textContent='▶ Play';} }
+  function next(){ if (step < totalSteps()-1){ step++; render(); } else stop(); }
+  function play(){ if(timer) return stop();
+    document.getElementById('play').textContent='❚❚ Pause'; timer=setInterval(next, 450); }
+
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); next(); };
+  document.getElementById('reset').onclick = () => { stop(); step=0; render(); };
+  scrub.oninput = () => { stop(); step = +scrub.value; render(); };
+  nSlider.oninput = () => { stop(); recompute(); step=0; render(); };
+  window.addEventListener('resize', render);
+  recompute(); render();
+})();
+</script>

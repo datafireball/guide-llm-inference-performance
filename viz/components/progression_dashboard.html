@@ -1,0 +1,239 @@
+<!-- progression_dashboard — the whole curriculum in one bar chart (CAPSTONE).
+     Contract: window.VIZ_DATA = { device?: string, rows: [{
+       module, label, throughput_tok_s, total_tok_s, ttft_ms, peak_mem_mb, device }] }
+     Horizontal bars in curriculum order (sort by module id) showing the climb from
+     naive -> KV cache -> compile -> flash -> quant -> variants -> batching/paged ->
+     speculative -> distributed. Metric toggle re-renders; per-bar hover gives the
+     technique, the value, and the mechanism / bottleneck it exposes. Device filter.
+     Single axis, thin bars w/ 4px rounded ends, recessive gridlines, direct labels,
+     colored by device group (legend present). Self-contained; theme.css roles. -->
+
+<div class="viz-root">
+  <p class="viz-title">The whole curriculum, one chart: decode throughput climbs technique by technique</p>
+  <p class="viz-sub">Each bar is one module, in course order. The same little model gets faster and
+    cheaper as each idea lands — stop recomputing (KV cache), fuse kernels (compile / flash),
+    shrink weights (quant), share work across requests (batching / paged), guess ahead (speculative),
+    then spread across GPUs. Toggle the metric; hover a bar for the mechanism it exposes.</p>
+
+  <div class="viz-controls">
+    <span class="viz-readout" style="margin-right:2px">metric:</span>
+    <button class="viz-btn viz-btn--primary" data-metric="throughput_tok_s">Throughput</button>
+    <button class="viz-btn" data-metric="total_tok_s">End-to-end tok/s</button>
+    <button class="viz-btn" data-metric="ttft_ms">TTFT (ms)</button>
+    <button class="viz-btn" data-metric="peak_mem_mb">Peak memory</button>
+    <span style="flex:1"></span>
+    <span class="viz-readout">device:</span>
+    <select id="devFilter" class="viz-btn" style="padding:6px 8px"></select>
+  </div>
+
+  <div class="viz-legend" id="legend"></div>
+
+  <div class="viz-card">
+    <div class="viz-mono" id="metricHint" style="font-size:12px;margin-bottom:6px;color:var(--text-secondary)"></div>
+    <svg id="chart" width="100%" height="440" role="img" aria-label="throughput by curriculum module"></svg>
+  </div>
+
+  <div class="viz-stats" id="stats"></div>
+
+  <p class="viz-sub" style="margin-top:10px" id="foot"></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const fbRows = [
+    {module:"01-naive-baseline",label:"Naive baseline",throughput_tok_s:27,total_tok_s:27,ttft_ms:41,peak_mem_mb:640,device:"RTX 3090"},
+    {module:"02-kv-cache",label:"KV cache",throughput_tok_s:144,total_tok_s:138,ttft_ms:39,peak_mem_mb:712,device:"RTX 3090"},
+    {module:"03-kv-optimized",label:"KV cache (optimized)",throughput_tok_s:166,total_tok_s:159,ttft_ms:38,peak_mem_mb:705,device:"RTX 3090"},
+    {module:"04-torch-compile",label:"torch.compile",throughput_tok_s:301,total_tok_s:287,ttft_ms:812,peak_mem_mb:731,device:"RTX 3090"},
+    {module:"05-flash-attention",label:"FlashAttention",throughput_tok_s:352,total_tok_s:338,ttft_ms:780,peak_mem_mb:690,device:"RTX 3090"},
+    {module:"06-quantization-int8",label:"INT8 weight-only",throughput_tok_s:419,total_tok_s:402,ttft_ms:770,peak_mem_mb:402,device:"RTX 3090"},
+    {module:"07-gqa-mqa",label:"GQA / MQA heads",throughput_tok_s:463,total_tok_s:445,ttft_ms:765,peak_mem_mb:388,device:"RTX 3090"},
+    {module:"08-continuous-batch",label:"Continuous batching",throughput_tok_s:1240,total_tok_s:1180,ttft_ms:190,peak_mem_mb:940,device:"RTX 3090"},
+    {module:"09-paged-attention",label:"PagedAttention",throughput_tok_s:1980,total_tok_s:1890,ttft_ms:175,peak_mem_mb:880,device:"RTX 3090"},
+    {module:"10-speculative",label:"Speculative decoding",throughput_tok_s:2760,total_tok_s:2610,ttft_ms:172,peak_mem_mb:1120,device:"RTX 3090"},
+    {module:"11-tensor-parallel",label:"Tensor parallel ×2",throughput_tok_s:4180,total_tok_s:3960,ttft_ms:118,peak_mem_mb:720,device:"2× A100"},
+    {module:"12-disaggregated",label:"Prefill/decode split",throughput_tok_s:5340,total_tok_s:5090,ttft_ms:94,peak_mem_mb:760,device:"2× A100"}
+  ];
+  const rows = (D.rows && D.rows.length) ? D.rows.slice() : fbRows;
+  rows.sort((a,b)=> String(a.module).localeCompare(String(b.module)));
+
+  // mechanism / bottleneck each module exposes (tooltip lookup)
+  const MECH = {
+    "01-naive-baseline":"O(n²) recompute every step, no batching — pure Python/launch overhead",
+    "02-kv-cache":"stop recomputing past K/V — decode goes O(n²)→O(n), now memory-bandwidth bound",
+    "03-kv-optimized":"contiguous KV + preallocation — fewer allocs, better cache locality",
+    "04-torch-compile":"fuse kernels & cut launch overhead — one-time compile cost inflates TTFT",
+    "05-flash-attention":"tiled attention, never materializes the N×N scores — saves memory & bandwidth",
+    "06-quantization-int8":"8-bit weights — half the bytes to move, the decode bottleneck, ~2× less VRAM",
+    "07-gqa-mqa":"fewer K/V heads — shrinks the KV cache that dominates decode bandwidth",
+    "08-continuous-batch":"pack many requests per forward pass — turns idle GPU into throughput",
+    "09-paged-attention":"paged KV like virtual memory — no fragmentation, bigger batches fit",
+    "10-speculative":"draft guesses k tokens, target verifies in one pass — more tokens per big pass",
+    "11-tensor-parallel":"shard each layer across GPUs, all-reduce per layer — cuts latency, needs NVLink",
+    "12-disaggregated":"separate prefill & decode pools — no interference, ship KV between them"
+  };
+
+  const METRICS = {
+    throughput_tok_s:{label:"Decode throughput", unit:"tok/s", better:"higher", dir:1},
+    total_tok_s:{label:"End-to-end throughput", unit:"tok/s", better:"higher", dir:1},
+    ttft_ms:{label:"Time to first token", unit:"ms", better:"lower", dir:-1},
+    peak_mem_mb:{label:"Peak memory", unit:"MB", better:"lower", dir:-1}
+  };
+
+  const tip = document.getElementById('tip');
+  const svg = document.getElementById('chart');
+  const css = getComputedStyle(document.documentElement);
+  const NS='http://www.w3.org/2000/svg';
+  function mk(tag,a,t){ const e=document.createElementNS(NS,tag); for(const k in a) e.setAttribute(k,a[k]); if(t!=null) e.textContent=t; return e; }
+  function clr(){ while(svg.firstChild) svg.removeChild(svg.firstChild); }
+  function showTip(e,txt){ tip.style.opacity=1; tip.style.left=(e.clientX+14)+'px'; tip.style.top=(e.clientY+14)+'px'; tip.innerHTML=txt; }
+  const hideTip=()=>tip.style.opacity=0;
+
+  // device colors (color by group -> legend)
+  const devices = [...new Set(rows.map(r=>r.device))];
+  const devColor = {};
+  const devSlots = ['var(--series-1)','var(--series-5)','var(--series-2)','var(--series-8)'];
+  devices.forEach((d,i)=> devColor[d] = devSlots[i % devSlots.length]);
+
+  // device filter
+  const sel = document.getElementById('devFilter');
+  sel.innerHTML = '<option value="__all">All devices</option>' + devices.map(d=>`<option value="${d}">${d}</option>`).join('');
+
+  let metric = 'throughput_tok_s';
+  let devFilter = '__all';
+  let anim = null;
+  const cur = new Map(); // module -> currently drawn value fraction (for tween)
+
+  function fmt(v){ return v>=1000 ? (v/1000).toFixed(v>=10000?0:1)+'k' : (''+v); }
+
+  function visRows(){ return rows.filter(r=> devFilter==='__all' || r.device===devFilter); }
+
+  function niceTicks(max){
+    const raw = max/4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1,2,2.5,5,10].map(m=>m*mag).find(s=>s>=raw) || mag;
+    const ticks=[]; for(let v=0; v<=max*1.0001; v+=step) ticks.push(v);
+    if (ticks[ticks.length-1] < max) ticks.push(ticks[ticks.length-1]+step);
+    return ticks;
+  }
+
+  function drawStatic(){
+    // legend
+    document.getElementById('legend').innerHTML = devices.map(d=>
+      `<span><i class="viz-swatch" style="background:${devColor[d]}"></i>${d}</span>`).join('')
+      + `<span style="color:var(--text-muted)">bars in curriculum order · ${METRICS[metric].better} is better</span>`;
+    const m = METRICS[metric];
+    document.getElementById('metricHint').innerHTML =
+      `<b>${m.label}</b> (${m.unit}) — <span class="viz-muted">${m.better} is better; ${m.dir>0?'longer bar = faster':'longer bar = more '+(metric==='ttft_ms'?'latency':'memory')}</span>`;
+    // metric buttons
+    document.querySelectorAll('[data-metric]').forEach(b=>b.classList.toggle('viz-btn--primary', b.dataset.metric===metric));
+  }
+
+  function layout(){
+    const data = visRows();
+    const W = svg.clientWidth || 640;
+    const padL = 150, padR = 54, padT = 24, padB = 10;
+    const rowH = 30, barH = 15;
+    const H = padT + data.length*rowH + padB;
+    svg.setAttribute('height', H);
+    const iw = W - padL - padR;
+    const max = Math.max(...data.map(r=>r[metric])) * 1.02;
+    return {data,W,H,padL,padR,padT,rowH,barH,iw,max};
+  }
+
+  function render(tween){
+    clr();
+    const {data,W,H,padL,padT,rowH,barH,iw,max} = layout();
+    const xOf = v => padL + iw*(v/max);
+
+    // gridlines + top axis labels (recessive)
+    niceTicks(max).forEach(v=>{
+      const x = xOf(v);
+      svg.appendChild(mk('line',{x1:x,y1:padT-4,x2:x,y2:H-6,stroke:'var(--gridline)','stroke-width':1}));
+      svg.appendChild(mk('text',{x:x,y:padT-10,'text-anchor':'middle',style:'font-size:9.5px;fill:var(--text-muted)'},fmt(v)));
+    });
+    // baseline
+    svg.appendChild(mk('line',{x1:padL,y1:padT-4,x2:padL,y2:H-6,stroke:'var(--baseline)','stroke-width':1}));
+
+    const best = Math.max(...data.map(r=>r[metric]));
+    data.forEach((r,i)=>{
+      const y = padT + i*rowH;
+      const cy = y + rowH/2;
+      // label
+      const lbl = mk('text',{x:padL-10,y:cy+4,'text-anchor':'end',style:'font-size:11.5px;fill:var(--text-secondary)'},r.label);
+      svg.appendChild(lbl);
+      svg.appendChild(mk('text',{x:6,y:cy+4,'text-anchor':'start',style:'font-family:var(--mono);font-size:9px;fill:var(--text-muted)'},r.module.split('-')[0]));
+
+      const targetFrac = r[metric]/max;
+      const startFrac = tween ? (cur.get(r.module) ?? 0) : targetFrac;
+      const bw = iw*startFrac;
+      const bar = mk('rect',{x:padL,y:cy-barH/2,width:Math.max(0.5,bw),height:barH,rx:4,fill:devColor[r.device],'fill-opacity':r[metric]===best?1:0.82});
+      bar.dataset.module = r.module;
+      bar.style.cursor='pointer';
+      const mech = MECH[r.module] || '';
+      const html = `<b>${r.label}</b> · <span style="opacity:.8">${r.device}</span><br>`
+        + `${METRICS[metric].label}: <b>${r[metric].toLocaleString()} ${METRICS[metric].unit}</b><br>`
+        + `<span style="opacity:.85">${mech}</span>`;
+      bar.addEventListener('mousemove',e=>showTip(e,html));
+      bar.addEventListener('mouseleave',hideTip);
+      svg.appendChild(bar);
+
+      // direct value label at bar end
+      const vlabel = mk('text',{x:padL+iw*targetFrac+6,y:cy+4,'text-anchor':'start',style:`font-family:var(--mono);font-size:10.5px;fill:${r[metric]===best?'var(--text-primary)':'var(--text-secondary)'};font-weight:${r[metric]===best?'650':'400'}`}, r[metric].toLocaleString());
+      vlabel.dataset.vfor = r.module;
+      svg.appendChild(vlabel);
+    });
+
+    if (tween) runTween();
+  }
+
+  function runTween(){
+    if (anim) cancelAnimationFrame(anim);
+    const {data,padL,iw,max} = layout();
+    const t0 = performance.now(), dur=460;
+    const froms = new Map(), tos = new Map();
+    data.forEach(r=>{ froms.set(r.module, cur.get(r.module) ?? 0); tos.set(r.module, r[metric]/max); });
+    function frame(now){
+      const p = Math.min(1,(now-t0)/dur), e = 1-Math.pow(1-p,3);
+      svg.querySelectorAll('rect[data-module]').forEach(rect=>{
+        const mmod = rect.dataset.module;
+        const f = froms.get(mmod)*(1-e) + tos.get(mmod)*e;
+        cur.set(mmod, f);
+        rect.setAttribute('width', Math.max(0.5, iw*f));
+        const vl = svg.querySelector(`text[data-vfor="${CSS.escape(mmod)}"]`);
+        if (vl) vl.setAttribute('x', padL + iw*f + 6);
+      });
+      if (p<1) anim = requestAnimationFrame(frame);
+    }
+    anim = requestAnimationFrame(frame);
+  }
+
+  function stats(){
+    const data = visRows();
+    if (!data.length){ document.getElementById('stats').innerHTML=''; return; }
+    const first = data[0], last = data[data.length-1];
+    const tp = k => k.throughput_tok_s;
+    const span = (tp(last)/tp(first));
+    document.getElementById('stats').innerHTML =
+      tile(fmt(tp(first))+' → '+fmt(tp(last)), 'tok/s, naive → best')
+      + tile(span.toFixed(0)+'×','total speedup')
+      + tile(data.length+'','modules charted')
+      + tile(D.device? '' : '', '');
+    document.getElementById('foot').innerHTML =
+      `From <b>${first.label}</b> to <b>${last.label}</b> is a <b>${span.toFixed(0)}×</b> throughput gain — most of it before ever adding a second GPU. `
+      + `${D.device?('Runs: '+esc(D.device)+'.'):''}`;
+  }
+  function tile(v,k){ return v||k ? `<div class="viz-stat"><div class="v viz-mono">${v}</div><div class="k">${k}</div></div>` : ''; }
+  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  document.querySelectorAll('[data-metric]').forEach(b=> b.onclick = ()=>{
+    if (metric===b.dataset.metric) return;
+    metric = b.dataset.metric; drawStatic(); render(true); stats();
+  });
+  sel.onchange = ()=>{ devFilter = sel.value; cur.clear(); drawStatic(); render(false); stats(); };
+  window.addEventListener('resize', ()=>{ render(false); });
+
+  drawStatic(); render(false); stats();
+})();
+</script>

@@ -1,0 +1,1 @@
+{"layers":32,"q_heads":32,"head_dim":128,"seq_len":8192,"batch":8,"gqa_groups":8,"mla_latent":512}

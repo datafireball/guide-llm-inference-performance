@@ -1,0 +1,29 @@
+# Cloned upstream repos (Raschka, gpt-fast, vllm, etc.) — pulled by setup scripts
+/external/*
+!/external/.gitkeep
+
+# Model weights & caches
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+.cache/
+hf_cache/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Benchmark artifacts we regenerate (keep the CSV, ignore images by default)
+/results/*.png
+/results/*.svg
+
+# Modal / secrets
+.env
+*.local
+
+# viz standalone smoke-test output (regenerated)
+/viz/out/

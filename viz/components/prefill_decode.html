@@ -1,0 +1,210 @@
+<!-- prefill_decode — the two phases of autoregressive generation on one timeline.
+     Contract: window.VIZ_DATA = { n_prompt, n_decode, prefill_ms, tpot_ms, model? }
+       PREFILL : all N prompt tokens go through the model in ONE parallel pass
+                 (compute-bound). Its end is TTFT (time to first token).
+       DECODE  : one token per full model pass, strictly sequential
+                 (bandwidth-bound). The gap between tokens is TPOT (a.k.a. ITL).
+     Animated left-to-right: Play/Pause/Step/Reset + a scrubber over decode steps.
+     No external libs — reads roles from the injected theme. -->
+
+<div class="viz-root">
+  <p class="viz-title">Prefill vs decode: one parallel pass, then one token at a time</p>
+  <p class="viz-sub"><b>Prefill</b> chews the entire prompt in a single parallel forward pass — that sets
+    <b>TTFT</b>. Then <b>decode</b> emits one token per full pass, sequentially, and each gap is <b>TPOT</b>
+    (inter-token latency). Press <span class="viz-kbd">Step</span> to emit the next token.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="readout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-compute)"></i>prefill — prompt tokens, one parallel pass</span>
+    <span><i class="viz-swatch" style="background:var(--role-memory)"></i>decode — one token per pass, sequential</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>not yet generated</span>
+  </div>
+
+  <div class="viz-card">
+    <svg id="tl" width="100%" viewBox="0 0 680 210" role="img"
+      aria-label="generation timeline: a wide prefill block then sequential decode tokens"></svg>
+  </div>
+
+  <div class="viz-stats">
+    <div class="viz-stat"><div class="v viz-mono" id="ttft" style="color:var(--role-compute)">–</div>
+      <div class="k">TTFT (ms)</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="tpot" style="color:var(--role-memory)">–</div>
+      <div class="k">TPOT (ms/token)</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="ntok">0</div>
+      <div class="k">tokens generated</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="elapsed">0</div>
+      <div class="k">elapsed (ms)</div></div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:10px">
+    Prefill parallelizes over all <b id="npLbl"></b> prompt tokens at once, so TTFT barely grows with prompt
+    length until you are compute-bound. Decode cannot parallelize over time — token <i>t+1</i> needs token
+    <i>t</i> first — so total latency ≈ TTFT + tokens × TPOT. <span class="viz-muted" id="modelNote"></span></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const nPrompt = Math.max(1, D.n_prompt || 32);
+  const nDecode = Math.max(1, D.n_decode || 24);
+  const prefillMs = D.prefill_ms || 182;
+  const tpotMs    = D.tpot_ms || 22;
+
+  const $ = (id) => document.getElementById(id);
+  const tip = $('tip'), svg = $('tl'), scrub = $('scrub');
+  scrub.max = nDecode;
+  $('npLbl').textContent = nPrompt;
+  $('ttft').textContent = Math.round(prefillMs).toLocaleString();
+  $('tpot').textContent = Math.round(tpotMs).toLocaleString();
+  $('modelNote').textContent = D.model ? `Timings from a ${D.model} run.` : '';
+
+  // ---- geometry (viewBox units) ----
+  const W = 680, H = 210, L = 46, R = 16, T = 40, B = 42;
+  const pw = W - L - R;
+  const laneY = 78, laneH = 46;                 // the block lane
+  const totalMs = prefillMs + nDecode * tpotMs; // full generation time
+  const x = (ms) => L + (ms / totalMs) * pw;    // time -> x
+
+  // decode blocks are equal tpot-wide slices after prefill
+  const decX = (i) => x(prefillMs + i * tpotMs);        // left edge of decode block i (0-based)
+  const decW = () => x(prefillMs + tpotMs) - x(prefillMs);
+
+  // mini prompt cells packed inside the prefill block (shows parallelism)
+  function prefillCells() {
+    const x0 = x(0) + 4, x1 = x(prefillMs) - 4, w = Math.max(6, x1 - x0);
+    const per = Math.min(nPrompt, Math.max(1, Math.floor(w / 6)));
+    const rows = Math.ceil(nPrompt / per);
+    const cw = w / per, ch = (laneH - 8) / rows;
+    let out = '';
+    for (let k = 0; k < nPrompt; k++) {
+      const r = Math.floor(k / per), c = k % per;
+      out += `<rect x="${(x0 + c * cw + 0.6).toFixed(1)}" y="${(laneY + 4 + r * ch + 0.6).toFixed(1)}" `
+        + `width="${(cw - 1.2).toFixed(1)}" height="${(ch - 1.2).toFixed(1)}" rx="1.5" `
+        + `fill="var(--surface-1)" fill-opacity="0.55"></rect>`;
+    }
+    return out;
+  }
+
+  let step = 0, timer = null;   // step = decode tokens emitted (0..nDecode)
+
+  function render() {
+    let s = '';
+
+    // ---- time axis ----
+    s += `<line class="axis" x1="${L}" y1="${laneY + laneH + 10}" x2="${L + pw}" y2="${laneY + laneH + 10}" `
+      + `stroke="var(--baseline)"></line>`;
+    const nTicks = 6;
+    for (let k = 0; k <= nTicks; k++) {
+      const ms = totalMs * k / nTicks, tx = x(ms);
+      s += `<line x1="${tx.toFixed(1)}" y1="${laneY + laneH + 10}" x2="${tx.toFixed(1)}" y2="${laneY + laneH + 15}" `
+        + `stroke="var(--baseline)"></line>`;
+      s += `<text x="${tx.toFixed(1)}" y="${laneY + laneH + 28}" text-anchor="middle" `
+        + `style="font-size:10px;fill:var(--text-muted)">${Math.round(ms)}</text>`;
+    }
+    s += `<text x="${L + pw}" y="${laneY + laneH + 28}" text-anchor="end" `
+      + `style="font-size:10px;fill:var(--text-secondary)">ms →</text>`;
+
+    // ---- prefill block ----
+    const pfW = x(prefillMs) - x(0);
+    s += `<g class="seg" data-kind="prefill">`
+      + `<rect x="${x(0).toFixed(1)}" y="${laneY}" width="${pfW.toFixed(1)}" height="${laneH}" rx="5" `
+      + `fill="var(--role-compute)"></rect>${prefillCells()}</g>`;
+    s += `<text x="${(x(0) + pfW / 2).toFixed(1)}" y="${laneY - 10}" text-anchor="middle" `
+      + `style="font-size:11px;fill:var(--role-compute);font-weight:650">PREFILL · ${nPrompt} tokens, 1 pass</text>`;
+
+    // ---- decode blocks ----
+    const dW = decW();
+    for (let i = 0; i < nDecode; i++) {
+      const revealed = i < step;
+      const bx = decX(i);
+      const fill = revealed ? 'var(--role-memory)' : 'var(--surface-2)';
+      const op = revealed ? 1 : 1;
+      const stroke = revealed ? 'var(--surface-1)' : 'var(--border)';
+      s += `<g class="seg" data-kind="decode" data-i="${i}">`
+        + `<rect x="${(bx + 0.6).toFixed(1)}" y="${laneY}" width="${(dW - 1.2).toFixed(1)}" height="${laneH}" rx="2.5" `
+        + `fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="0.75"></rect>`;
+      // emitted-token dot above a revealed block
+      if (revealed) {
+        s += `<circle cx="${(bx + dW / 2).toFixed(1)}" cy="${laneY - 12}" r="3" fill="var(--role-memory)"></circle>`;
+      }
+      s += `</g>`;
+    }
+
+    // ---- TTFT marker (end of prefill = first token ready) ----
+    const ttx = x(prefillMs);
+    s += `<line x1="${ttx.toFixed(1)}" y1="${laneY - 26}" x2="${ttx.toFixed(1)}" y2="${laneY + laneH + 6}" `
+      + `stroke="var(--role-compute)" stroke-width="1.25" stroke-dasharray="4 3"></line>`;
+    s += `<text x="${(ttx + 4).toFixed(1)}" y="${laneY - 30}" `
+      + `style="font-size:10px;fill:var(--role-compute);font-weight:650">TTFT ${Math.round(prefillMs)}ms</text>`;
+
+    // ---- TPOT gap bracket between first two decode tokens ----
+    if (nDecode >= 2) {
+      const a = decX(0) + dW / 2, b = decX(1) + dW / 2, gy = laneY + laneH + 42;
+      s += `<line x1="${a.toFixed(1)}" y1="${gy}" x2="${b.toFixed(1)}" y2="${gy}" `
+        + `stroke="var(--role-memory)" stroke-width="1.25"></line>`;
+      s += `<line x1="${a.toFixed(1)}" y1="${gy - 3}" x2="${a.toFixed(1)}" y2="${gy + 3}" stroke="var(--role-memory)"></line>`;
+      s += `<line x1="${b.toFixed(1)}" y1="${gy - 3}" x2="${b.toFixed(1)}" y2="${gy + 3}" stroke="var(--role-memory)"></line>`;
+      s += `<text x="${((a + b) / 2).toFixed(1)}" y="${gy - 5}" text-anchor="middle" `
+        + `style="font-size:10px;fill:var(--role-memory);font-weight:650">TPOT ${Math.round(tpotMs)}ms</text>`;
+    }
+
+    // ---- playhead at current elapsed time ----
+    const elapsed = prefillMs + step * tpotMs;
+    const phx = x(elapsed);
+    s += `<line x1="${phx.toFixed(1)}" y1="${laneY - 6}" x2="${phx.toFixed(1)}" y2="${laneY + laneH + 6}" `
+      + `stroke="var(--text-primary)" stroke-width="1.5"></line>`;
+
+    svg.innerHTML = s;
+
+    // ---- hover tooltips ----
+    svg.querySelectorAll('.seg').forEach(g => {
+      g.style.cursor = 'help';
+      g.addEventListener('mousemove', (e) => {
+        tip.style.opacity = 1;
+        tip.style.left = (e.clientX + 12) + 'px';
+        tip.style.top = (e.clientY + 12) + 'px';
+        if (g.dataset.kind === 'prefill')
+          tip.textContent = `prefill: ${nPrompt} prompt tokens in one pass → ${Math.round(prefillMs)}ms (TTFT)`;
+        else {
+          const i = +g.dataset.i;
+          tip.textContent = `decode token ${i + 1}: emitted at ${Math.round(prefillMs + (i + 1) * tpotMs)}ms`;
+        }
+      });
+      g.addEventListener('mouseleave', () => tip.style.opacity = 0);
+    });
+
+    // ---- readouts ----
+    $('ntok').textContent = step;
+    $('elapsed').textContent = Math.round(elapsed).toLocaleString();
+    $('readout').textContent = step === 0
+      ? 'prefill done · first token ready (TTFT)'
+      : `decode ${step} / ${nDecode}`;
+    scrub.value = step;
+  }
+
+  // ---- animation controls ----
+  function next() { if (step < nDecode) { step++; render(); } else stop(); }
+  function stop() { if (timer) { clearInterval(timer); timer = null; $('play').textContent = '▶ Play'; } }
+  function play() {
+    if (timer) return stop();
+    if (step >= nDecode) { step = 0; render(); }
+    $('play').textContent = '❚❚ Pause';
+    timer = setInterval(next, 420);
+  }
+  $('play').onclick  = play;
+  $('step').onclick  = () => { stop(); next(); };
+  $('reset').onclick = () => { stop(); step = 0; render(); };
+  scrub.oninput = () => { stop(); step = +scrub.value; render(); };
+  window.addEventListener('resize', render);
+
+  render();
+})();
+</script>

@@ -1,0 +1,260 @@
+<!-- roofline — why decode is memory-bandwidth-bound and prefill is compute-bound.
+     Contract: window.VIZ_DATA = {
+       presets: [{ label, params_b, bytes_per_param, bandwidth_gbs, tflops? }],
+       default_index: int
+     }
+     The headline number is the single-stream decode ceiling:
+         tok/s = HBM_bytes_per_s / (params * bytes_per_param)
+     because emitting one token means streaming every weight through the ALUs once.
+     The chart is a classic log-log roofline over BATCH SIZE: a sloped memory-bound
+     region (throughput grows as you batch, reusing each weight read) that flattens
+     into a compute-bound roof. A dot marks the current operating point; sliders and
+     preset buttons move it. No external libs — reads roles from the injected theme. -->
+
+<div class="viz-root">
+  <p class="viz-title">Roofline: decode is memory-bound, prefill is compute-bound</p>
+  <p class="viz-sub">Generating one token streams <b>every</b> model weight through the GPU once, so
+    single-stream decode speed is capped by memory bandwidth ÷ model bytes — not by FLOPs.
+    Batching many requests reuses each weight read, climbing the memory slope until you finally
+    hit the compute roof. Drag the sliders or pick a preset.</p>
+
+  <div class="viz-controls" id="presets"></div>
+
+  <div class="viz-row">
+    <!-- ---- controls column ---- -->
+    <div class="viz-col viz-card" style="flex:1 1 230px;max-width:320px">
+      <label class="viz-mono" style="font-size:12px;display:block;margin-bottom:2px">
+        model size <span class="viz-muted" id="paramsLbl"></span></label>
+      <input type="range" id="params" min="0" max="1000" value="500" style="width:100%">
+
+      <div class="viz-mono" style="font-size:12px;margin:12px 0 4px">precision / bytes per param</div>
+      <div class="viz-controls" id="dtypes" style="margin:0"></div>
+
+      <label class="viz-mono" style="font-size:12px;display:block;margin:12px 0 2px">
+        HBM bandwidth <span class="viz-muted" id="bwLbl"></span></label>
+      <input type="range" id="bw" min="100" max="4000" step="10" value="936" style="width:100%">
+
+      <label class="viz-mono" style="font-size:12px;display:block;margin:12px 0 2px">
+        batch size <span class="viz-muted" id="batchLbl"></span></label>
+      <input type="range" id="batch" min="0" max="1000" value="0" style="width:100%">
+
+      <div style="margin-top:14px">
+        <div class="viz-stat"><div class="v viz-mono" id="ceiling" style="color:var(--role-memory)">–</div>
+          <div class="k">single-stream decode ceiling (tok/s)</div></div>
+      </div>
+    </div>
+
+    <!-- ---- chart column ---- -->
+    <div class="viz-col viz-card" style="flex:2 1 380px">
+      <div class="viz-legend" style="margin-top:0">
+        <span><i class="viz-swatch" style="background:var(--role-memory)"></i>memory-bandwidth-bound (decode)</span>
+        <span><i class="viz-swatch" style="background:var(--role-compute)"></i>compute-bound roof (prefill / big batch)</span>
+        <span><i class="viz-swatch" style="background:var(--text-primary)"></i>current config</span>
+      </div>
+      <svg id="chart" width="100%" viewBox="0 0 660 360" role="img"
+        aria-label="roofline chart of tokens per second versus batch size"></svg>
+      <div class="viz-stats">
+        <div class="viz-stat"><div class="v viz-mono" id="opTps">–</div>
+          <div class="k">tok/s at this batch</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="msTok">–</div>
+          <div class="k">ms / token (batch 1)</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="ridge">–</div>
+          <div class="k">batch to become compute-bound</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="bound" style="color:var(--role-memory)">–</div>
+          <div class="k">this batch is</div></div>
+      </div>
+    </div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px">
+    The dot sits deep in the <b style="color:var(--role-memory)">memory-bound</b> region at batch 1:
+    that is the entire reason a KV cache, quantization (fewer bytes/param → steeper slope), and
+    continuous batching (climb toward the roof) all speed up decoding. Prefill lives up on the
+    <b style="color:var(--role-compute)">compute roof</b> because it processes the whole prompt in parallel.</p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const presets = (D.presets && D.presets.length) ? D.presets : [
+    { label: "RTX 3090 · GPT-2 124M fp16", params_b: 0.124, bytes_per_param: 2, bandwidth_gbs: 936, tflops: 71 },
+    { label: "RTX 3090 · Llama-3-8B fp16", params_b: 8,     bytes_per_param: 2, bandwidth_gbs: 936, tflops: 71 },
+    { label: "A100 80GB · Llama-3-8B fp16", params_b: 8,    bytes_per_param: 2, bandwidth_gbs: 2039, tflops: 312 },
+    { label: "H100 SXM · Llama-3-70B fp16", params_b: 70,   bytes_per_param: 2, bandwidth_gbs: 3350, tflops: 990 }
+  ];
+  const defIdx = Math.min(D.default_index || 0, presets.length - 1);
+
+  // ---- element handles ----
+  const svg   = document.getElementById('chart');
+  const tip   = document.getElementById('tip');
+  const $ = (id) => document.getElementById(id);
+
+  // ---- log-mapped model-size slider: 0.05B .. 200B over 0..1000 ----
+  const P_MIN = 0.05, P_MAX = 200;
+  const sliderToParams = (v) => P_MIN * Math.pow(P_MAX / P_MIN, v / 1000);
+  const paramsToSlider = (p) => 1000 * Math.log(p / P_MIN) / Math.log(P_MAX / P_MIN);
+  // ---- log-mapped batch slider: 1 .. 512 over 0..1000 ----
+  const B_MAX = 512;
+  const sliderToBatch = (v) => Math.max(1, Math.round(Math.pow(B_MAX, v / 1000)));
+  const batchToSlider = (b) => 1000 * Math.log(b) / Math.log(B_MAX);
+
+  // ---- current state (params_b, bytes, bandwidth, tflops carried from preset) ----
+  let st = { ...presets[defIdx] };
+
+  // ---- dtype buttons ----
+  const DTYPES = [ { label: "fp16", bytes: 2 }, { label: "int8", bytes: 1 }, { label: "int4", bytes: 0.5 } ];
+  const dtypeWrap = $('dtypes');
+  DTYPES.forEach(d => {
+    const b = document.createElement('button');
+    b.className = 'viz-btn'; b.textContent = d.label; b.dataset.bytes = d.bytes;
+    b.onclick = () => { st.bytes_per_param = d.bytes; syncControls(); render(); };
+    dtypeWrap.appendChild(b);
+  });
+
+  // ---- preset buttons ----
+  const presetWrap = $('presets');
+  presets.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.className = 'viz-btn' + (i === defIdx ? ' viz-btn--primary' : '');
+    b.textContent = p.label; b.dataset.i = i;
+    b.onclick = () => { st = { ...presets[i] }; syncControls(); render(); markPreset(i); };
+    presetWrap.appendChild(b);
+  });
+  function markPreset(active) {
+    presetWrap.querySelectorAll('.viz-btn').forEach((b, i) =>
+      b.classList.toggle('viz-btn--primary', i === active));
+  }
+
+  // ---- core physics ----
+  // single-stream (batch-1) decode ceiling, tok/s
+  const base = () => (st.bandwidth_gbs * 1e9) / (st.params_b * 1e9 * st.bytes_per_param);
+  // compute roof, tok/s: peak_flops / (2 * params); 2 FLOPs per param per token
+  const roof = () => ((st.tflops || 100) * 1e12) / (2 * st.params_b * 1e9);
+  // attainable throughput when batching b requests
+  const tps  = (b) => Math.min(b * base(), roof());
+  const ridgeBatch = () => Math.max(1, roof() / base());
+
+  // ---- number formatting ----
+  const fmt = (v) => v >= 1000 ? Math.round(v).toLocaleString()
+    : v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+
+  // ---- chart geometry (viewBox units) ----
+  const W = 660, H = 360, L = 62, R = 18, T = 18, B = 42;
+  const pw = W - L - R, ph = H - T - B;
+
+  function render() {
+    const bBase = base(), bRoof = roof(), rBatch = ridgeBatch();
+    const curBatch = st.batch || 1;
+
+    // y (tok/s) log domain: from a bit below batch-1 value to a bit above the roof
+    const yMin = Math.max(bBase / 3, 1e-3);
+    const yMax = bRoof * 2.2;
+    const lx = (b) => L + (Math.log10(b) - 0) / (Math.log10(B_MAX) - 0) * pw;   // x: batch 1..512
+    const ly = (v) => T + ph - (Math.log10(v) - Math.log10(yMin)) / (Math.log10(yMax) - Math.log10(yMin)) * ph;
+
+    let s = '';
+
+    // ---- gridlines: y at powers of 10, x at powers of 2 ----
+    s += `<g class="grid">`;
+    const y0 = Math.ceil(Math.log10(yMin)), y1 = Math.floor(Math.log10(yMax));
+    for (let e = y0; e <= y1; e++) {
+      const v = Math.pow(10, e), y = ly(v);
+      s += `<line x1="${L}" y1="${y.toFixed(1)}" x2="${L + pw}" y2="${y.toFixed(1)}"></line>`;
+      s += `<text x="${L - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" `
+        + `style="font-size:10px;fill:var(--text-muted)">${fmt(v)}</text>`;
+    }
+    const xticks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+    xticks.forEach(b => {
+      const x = lx(b);
+      s += `<line x1="${x.toFixed(1)}" y1="${T}" x2="${x.toFixed(1)}" y2="${T + ph}"></line>`;
+      s += `<text x="${x.toFixed(1)}" y="${T + ph + 14}" text-anchor="middle" `
+        + `style="font-size:10px;fill:var(--text-muted)">${b}</text>`;
+    });
+    s += `</g>`;
+
+    // ---- axis titles ----
+    s += `<text x="${L + pw / 2}" y="${H - 6}" text-anchor="middle" `
+      + `style="font-size:11px;fill:var(--text-secondary)">batch size (requests decoded together) →</text>`;
+    s += `<text transform="translate(13 ${T + ph / 2}) rotate(-90)" text-anchor="middle" `
+      + `style="font-size:11px;fill:var(--text-secondary)">throughput (tok/s, log)</text>`;
+
+    // ---- roofline: sloped memory segment + flat compute roof ----
+    const ridgeVisible = rBatch <= B_MAX;
+    const bRidge = Math.min(rBatch, B_MAX);
+    // shaded fill under the roofline
+    const fillPts = [`${lx(1)},${(T + ph).toFixed(1)}`, `${lx(1)},${ly(bBase).toFixed(1)}`,
+      `${lx(bRidge)},${ly(tps(bRidge)).toFixed(1)}`];
+    if (ridgeVisible) fillPts.push(`${lx(B_MAX)},${ly(bRoof).toFixed(1)}`);
+    fillPts.push(`${lx(B_MAX)},${(T + ph).toFixed(1)}`);
+    s += `<polygon points="${fillPts.join(' ')}" fill="var(--role-memory)" fill-opacity="0.06"></polygon>`;
+
+    // memory-bound sloped line (rising)
+    s += `<line x1="${lx(1)}" y1="${ly(bBase).toFixed(1)}" x2="${lx(bRidge)}" y2="${ly(tps(bRidge)).toFixed(1)}" `
+      + `stroke="var(--role-memory)" stroke-width="3" stroke-linecap="round"></line>`;
+    // compute-bound flat roof
+    if (ridgeVisible) {
+      s += `<line x1="${lx(bRidge)}" y1="${ly(bRoof).toFixed(1)}" x2="${lx(B_MAX)}" y2="${ly(bRoof).toFixed(1)}" `
+        + `stroke="var(--role-compute)" stroke-width="3" stroke-linecap="round"></line>`;
+      // ridge point (where you cross from memory- to compute-bound)
+      s += `<circle cx="${lx(bRidge)}" cy="${ly(bRoof)}" r="4" fill="none" `
+        + `stroke="var(--text-secondary)" stroke-width="1.5"></circle>`;
+      s += `<text x="${(lx(bRidge) + 6).toFixed(1)}" y="${(ly(bRoof) - 6).toFixed(1)}" `
+        + `style="font-size:10px;fill:var(--text-secondary)">ridge ≈ batch ${Math.round(rBatch)}</text>`;
+    }
+
+    // ---- operating dot at current batch ----
+    const cx = lx(Math.min(curBatch, B_MAX)), cy = ly(tps(curBatch));
+    s += `<line x1="${cx.toFixed(1)}" y1="${T + ph}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" `
+      + `stroke="var(--text-primary)" stroke-width="1" stroke-dasharray="3 3" opacity="0.5"></line>`;
+    s += `<circle id="opdot" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" `
+      + `fill="var(--text-primary)" stroke="var(--surface-1)" stroke-width="2"></circle>`;
+
+    svg.innerHTML = s;
+
+    // hover on the operating dot
+    const dot = document.getElementById('opdot');
+    dot.style.cursor = 'help';
+    const boundNow = curBatch * bBase < bRoof ? 'memory-bound' : 'compute-bound';
+    dot.addEventListener('mousemove', (e) => {
+      tip.style.opacity = 1;
+      tip.style.left = (e.clientX + 12) + 'px';
+      tip.style.top = (e.clientY + 12) + 'px';
+      tip.textContent = `batch ${curBatch}: ${fmt(tps(curBatch))} tok/s · ${boundNow}`;
+    });
+    dot.addEventListener('mouseleave', () => tip.style.opacity = 0);
+
+    // ---- readouts ----
+    $('ceiling').textContent = fmt(bBase);
+    $('opTps').textContent   = fmt(tps(curBatch));
+    $('msTok').textContent   = fmt(1000 / bBase);
+    $('ridge').textContent   = Math.round(rBatch).toLocaleString();
+    const isMem = curBatch * bBase < bRoof;
+    const bd = $('bound');
+    bd.textContent = isMem ? 'memory-bound' : 'compute-bound';
+    bd.style.color = isMem ? 'var(--role-memory)' : 'var(--role-compute)';
+  }
+
+  // ---- keep sliders / labels in sync with state ----
+  function syncControls() {
+    $('params').value = paramsToSlider(st.params_b);
+    $('bw').value = st.bandwidth_gbs;
+    $('batch').value = batchToSlider(st.batch || 1);
+    dtypeWrap.querySelectorAll('.viz-btn').forEach(b =>
+      b.classList.toggle('viz-btn--primary', +b.dataset.bytes === st.bytes_per_param));
+    const pB = st.params_b;
+    $('paramsLbl').textContent = pB >= 1 ? `— ${pB.toFixed(pB < 10 ? 1 : 0)} B params`
+      : `— ${(pB * 1000).toFixed(0)} M params`;
+    $('bwLbl').textContent = `— ${st.bandwidth_gbs.toLocaleString()} GB/s`;
+    $('batchLbl').textContent = `— ${st.batch || 1}`;
+  }
+
+  // ---- slider wiring ----
+  $('params').oninput = (e) => { st.params_b = sliderToParams(+e.target.value); markPreset(-1); syncControls(); render(); };
+  $('bw').oninput     = (e) => { st.bandwidth_gbs = +e.target.value; markPreset(-1); syncControls(); render(); };
+  $('batch').oninput  = (e) => { st.batch = sliderToBatch(+e.target.value); syncControls(); render(); };
+
+  syncControls();
+  render();
+})();
+</script>

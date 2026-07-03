@@ -1,0 +1,289 @@
+<!-- parallelism — multi-GPU inference, three schematic modes.
+     Contract: window.VIZ_DATA = { gpus: int, layers: int, micro_batches: int, model?: string }
+       TENSOR   : split each layer's matmul ACROSS GPUs; every GPU holds a weight shard,
+                  an all-reduce (overhead) combines partials every layer. All GPUs busy
+                  every step -> low latency, no idle, but per-layer communication.
+       PIPELINE : different LAYERS on different GPUs; micro-batches flow stage->stage.
+                  Fill/drain leave "bubbles" (idle GPU-time) -> throughput hit at low batch.
+       DISAGG   : prefill pool builds the KV cache, ships it to a separate decode pool
+                  that streams tokens -> no prefill/decode interference.
+     Self-contained; reads roles from injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">Splitting one model across GPUs</p>
+  <p class="viz-sub">Three ways to use more than one GPU. <b>Tensor</b> slices every layer sideways,
+    <b>pipeline</b> hands whole layers down a line of GPUs, and <b>disaggregation</b> gives prefill and
+    decode their own machines. Watch where the GPUs stay busy — and where they idle.</p>
+
+  <div class="viz-controls" role="tablist">
+    <button class="viz-btn viz-btn--primary" data-mode="tp" id="tabTp">Tensor parallel</button>
+    <button class="viz-btn" data-mode="pp" id="tabPp">Pipeline parallel</button>
+    <button class="viz-btn" data-mode="dd" id="tabDd">Prefill / decode split</button>
+  </div>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="readout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend" id="legend"></div>
+
+  <div class="viz-card">
+    <div class="viz-mono" id="caption" style="font-size:12.5px;margin-bottom:10px;color:var(--text-secondary)"></div>
+    <svg id="stage" width="100%" height="300" role="img" aria-label="parallelism schematic"></svg>
+  </div>
+
+  <div class="viz-stats" id="stats"></div>
+
+  <p class="viz-sub" style="margin-top:12px" id="note"></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const G = Math.max(2, Math.min(8, D.gpus || 4));
+  const L = D.layers || 8;
+  const MB = D.micro_batches || 5;
+
+  const tip = document.getElementById('tip');
+  const svg = document.getElementById('stage');
+  const scrub = document.getElementById('scrub');
+  const css = getComputedStyle(document.documentElement);
+  const series = (i) => `var(--series-${(i % 8) + 1})`;
+
+  function showTip(e, txt){ tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px'; tip.innerHTML=txt; }
+  const hideTip = () => tip.style.opacity = 0;
+  function bind(el, txt){ el.addEventListener('mousemove', e=>showTip(e,txt)); el.addEventListener('mouseleave', hideTip); }
+  const NS = 'http://www.w3.org/2000/svg';
+  function mk(tag, attrs, txt){ const e=document.createElementNS(NS,tag); for(const k in attrs) e.setAttribute(k, attrs[k]); if(txt!=null) e.textContent=txt; return e; }
+  function clear(){ while(svg.firstChild) svg.removeChild(svg.firstChild); }
+
+  let mode = 'tp', step = 0, timer = null;
+
+  // ---- per-mode length of the animation ----
+  function maxStep() {
+    if (mode === 'tp') return L;                 // one column per layer
+    if (mode === 'pp') return MB + G - 1;        // fill + steady + drain
+    return 3;                                    // disagg: prefill / ship / decode
+  }
+
+  // ---------- TENSOR PARALLEL ----------
+  function drawTP() {
+    document.getElementById('caption').innerHTML =
+      `One token, ${L} layers. Every layer is sharded across all ${G} GPUs — they compute their `
+      + `slice <b>in parallel</b> (one column), then an <b>all-reduce</b> sums the partials before the next layer.`;
+    const W = svg.clientWidth || 620, padL = 70, padT = 26, padB = 30;
+    const cols = L, rows = G;
+    const cw = Math.max(14, (W - padL - 16) / cols - 6), gap = 6;
+    const ch = 26, cellGap = 6;
+    const H = padT + rows*(ch+cellGap) + padB;
+    svg.setAttribute('height', H);
+
+    // GPU row labels
+    for (let r=0; r<rows; r++){
+      const y = padT + r*(ch+cellGap);
+      svg.appendChild(mk('rect',{x:6,y:y,width:56,height:ch,rx:6,fill:'var(--surface-2)',stroke:'var(--border)'}));
+      svg.appendChild(mk('text',{x:34,y:y+ch/2+4,'text-anchor':'middle',style:`font-size:11px;fill:${'var(--text-secondary)'}`},`GPU ${r}`));
+    }
+    svg.appendChild(mk('text',{x:padL,y:16,style:'font-size:11px;fill:var(--text-muted)'},'layer →'));
+
+    for (let c=0; c<cols; c++){
+      const x = padL + c*(cw+gap);
+      const active = c < step;             // computed
+      const current = c === step-1;        // just computed this step
+      for (let r=0; r<rows; r++){
+        const y = padT + r*(ch+cellGap);
+        let fill = 'var(--surface-2)', op = 1, stroke='var(--border)';
+        if (active){ fill = series(r); op = current ? 1 : 0.85; stroke = series(r); }
+        else { op = 0.5; }
+        const cell = mk('rect',{x:x,y:y,width:cw,height:ch,rx:5,fill:fill,'fill-opacity':op,stroke:stroke});
+        bind(cell, `GPU ${r} · layer ${c} shard${active?' — computed':' — pending'}`);
+        svg.appendChild(cell);
+      }
+      // all-reduce marker after each computed column (overhead)
+      if (active){
+        const arx = x + cw + gap/2 - 1;
+        const bar = mk('rect',{x:arx,y:padT-2,width:3,height:rows*(ch+cellGap)-cellGap+4,rx:1.5,fill:'var(--role-overhead)','fill-opacity':current?1:0.6});
+        bind(bar, 'all-reduce: sum partial results across GPUs (needs fast interconnect)');
+        svg.appendChild(bar);
+      }
+    }
+  }
+
+  // ---------- PIPELINE PARALLEL ----------
+  function drawPP() {
+    const stageLayers = Math.round(L / G);
+    document.getElementById('caption').innerHTML =
+      `${G} GPUs, each holding ~${stageLayers} consecutive layers. ${MB} micro-batches flow down the `
+      + `pipeline. Cells before/after the wavefront are <b>bubbles</b> — idle GPU time at fill &amp; drain.`;
+    const W = svg.clientWidth || 620, padL = 70, padT = 26, padB = 30;
+    const cols = MB + G - 1, rows = G;
+    const cw = Math.max(16, (W - padL - 16) / cols - 5), gap = 5;
+    const ch = 26, cellGap = 6;
+    svg.setAttribute('height', padT + rows*(ch+cellGap) + padB);
+
+    for (let r=0; r<rows; r++){
+      const y = padT + r*(ch+cellGap);
+      svg.appendChild(mk('rect',{x:6,y:y,width:56,height:ch,rx:6,fill:'var(--surface-2)',stroke:'var(--border)'}));
+      svg.appendChild(mk('text',{x:34,y:y+ch/2+4,'text-anchor':'middle',style:'font-size:11px;fill:var(--text-secondary)'},`GPU ${r}`));
+    }
+    svg.appendChild(mk('text',{x:padL,y:16,style:'font-size:11px;fill:var(--text-muted)'},'time →'));
+
+    for (let t=0; t<cols; t++){
+      const x = padL + t*(cw+gap);
+      const revealed = t < step;
+      for (let s=0; s<rows; s++){
+        const y = padT + s*(ch+cellGap);
+        const m = t - s;                    // which micro-batch is at stage s at time t
+        const busy = (m >= 0 && m < MB);
+        let fill, op=1, stroke='var(--border)', label;
+        if (!revealed){ fill='var(--surface-2)'; op=0.5; label='pending'; }
+        else if (busy){ fill=series(m); stroke=series(m); label=`micro-batch ${m} at stage ${s}`; }
+        else { fill='var(--role-overhead)'; op=0.28; stroke='var(--role-overhead)'; label='bubble — GPU idle'; }
+        const cell = mk('rect',{x:x,y:y,width:cw,height:ch,rx:5,fill:fill,'fill-opacity':op,stroke:stroke});
+        if (revealed && busy){
+          bind(cell, label);
+          cell.appendChild(mk('title',{},label));
+          const tx = mk('text',{x:x+cw/2,y:y+ch/2+4,'text-anchor':'middle',style:'font-size:10px;fill:#fff'},'μ'+m);
+          svg.appendChild(cell); svg.appendChild(tx); continue;
+        }
+        bind(cell, revealed?label:'pending');
+        svg.appendChild(cell);
+      }
+    }
+  }
+
+  // ---------- PREFILL / DECODE DISAGGREGATION ----------
+  function drawDD() {
+    const half = Math.max(1, Math.floor(G/2));
+    document.getElementById('caption').innerHTML =
+      `Prompt goes to a <b>prefill pool</b> (${half} GPU${half>1?'s':''}); its KV cache is shipped to a separate `
+      + `<b>decode pool</b> (${G-half} GPU${G-half>1?'s':''}) that streams tokens — so long prefills never stall active decodes.`;
+    const W = svg.clientWidth || 620, H = 260;
+    svg.setAttribute('height', H);
+    const boxW = 160, boxH = 150, pyTop = 50;
+    const leftX = 24, rightX = W - boxW - 24;
+
+    function pool(x, title, n, phaseActive, kind){
+      const g = mk('g',{});
+      g.appendChild(mk('rect',{x:x,y:pyTop,width:boxW,height:boxH,rx:10,fill:'var(--surface-2)',stroke:phaseActive?'var(--series-1)':'var(--border)','stroke-width':phaseActive?2:1}));
+      g.appendChild(mk('text',{x:x+boxW/2,y:pyTop-10,'text-anchor':'middle',style:'font-size:12px;font-weight:650;fill:var(--text-primary)'},title));
+      const cols = Math.ceil(Math.sqrt(n)), gw=(boxW-24)/cols;
+      for (let i=0;i<n;i++){
+        const r=Math.floor(i/cols), c=i%cols;
+        const gx=x+12+c*gw, gy=pyTop+16+r*32;
+        g.appendChild(mk('rect',{x:gx,y:gy,width:gw-8,height:24,rx:5,fill:phaseActive?series(kind==='prefill'?i:i+half):'var(--surface-1)','fill-opacity':phaseActive?0.9:0.6,stroke:'var(--border)'}));
+        g.appendChild(mk('text',{x:gx+(gw-8)/2,y:gy+16,'text-anchor':'middle',style:'font-size:9.5px;fill:'+(phaseActive?'#fff':'var(--text-muted)')},'GPU'+(kind==='prefill'?i:i+half)));
+      }
+      bind(g, kind==='prefill'?'prefill pool: compute-bound, builds KV cache for the whole prompt in one pass':'decode pool: memory-bound, streams tokens one at a time from the shipped KV cache');
+      svg.appendChild(g);
+    }
+
+    // phase: step 0 idle, 1 prefill busy, 2 shipping KV, 3 decode streaming
+    pool(leftX, 'Prefill pool', half, step===1, 'prefill');
+    pool(rightX, 'Decode pool', G-half, step>=3, 'decode');
+
+    // prompt in
+    if (step>=1){
+      svg.appendChild(mk('text',{x:leftX,y:pyTop+boxH+24,style:'font-size:11px;fill:var(--text-secondary)'},'prompt ▸ prefill (1 big pass)'));
+    }
+    // KV cache packet traveling
+    const midY = pyTop + boxH/2;
+    if (step>=2){
+      const frac = step===2 ? 0.5 : 1;
+      const startX = leftX+boxW, endX = rightX;
+      const px = startX + (endX-startX)*frac;
+      // path line
+      svg.appendChild(mk('line',{x1:startX,y1:midY,x2:endX,y2:midY,stroke:'var(--role-overhead)','stroke-width':2,'stroke-dasharray':'5 4'}));
+      const pk = mk('g',{});
+      pk.appendChild(mk('rect',{x:px-26,y:midY-14,width:52,height:28,rx:6,fill:'var(--role-cache)',stroke:'var(--role-cache)'}));
+      pk.appendChild(mk('text',{x:px,y:midY+4,'text-anchor':'middle',style:'font-size:10px;fill:#fff;font-family:var(--mono)'},'KV$'));
+      bind(pk,'KV cache for the whole prompt is shipped over the interconnect to the decode pool');
+      svg.appendChild(pk);
+      svg.appendChild(mk('text',{x:(startX+endX)/2,y:midY-22,'text-anchor':'middle',style:'font-size:10.5px;fill:var(--role-overhead)'},'ship KV cache'));
+    }
+    // streamed tokens out
+    if (step>=3){
+      svg.appendChild(mk('text',{x:rightX+boxW/2,y:pyTop+boxH+24,'text-anchor':'middle',style:'font-size:11px;fill:var(--success-text)'},'streams tokens ▸ ▸ ▸'));
+    }
+  }
+
+  // ---- legend / stats / note per mode ----
+  function chrome() {
+    const legend = document.getElementById('legend');
+    const stats = document.getElementById('stats');
+    const note = document.getElementById('note');
+    let lg = '';
+    for (let i=0;i<G;i++) lg += `<span><i class="viz-swatch" style="background:${series(i)}"></i>GPU ${i}</span>`;
+    if (mode==='tp') lg += `<span><i class="viz-swatch" style="background:var(--role-overhead)"></i>all-reduce (comm overhead)</span>`;
+    if (mode==='pp') lg += `<span><i class="viz-swatch" style="background:var(--role-overhead);opacity:.5"></i>bubble (idle GPU time)</span>`;
+    if (mode==='dd') lg += `<span><i class="viz-swatch" style="background:var(--role-cache)"></i>KV cache in flight</span>`;
+    legend.innerHTML = lg;
+
+    if (mode==='tp'){
+      const done = Math.min(step, L);
+      stats.innerHTML = statTile(done+'/'+L,'layers computed')
+        + statTile(G+'×','GPUs busy each step')
+        + statTile(done+'', 'all-reduces so far')
+        + statTile('~'+L,'sequential steps (not '+(L*G)+')');
+      note.innerHTML = 'Tensor parallel keeps <b>every GPU busy every step</b>, so it cuts <b>latency</b> — but it '
+        + 'all-reduces after each of the ' + L + ' layers, so it wants a fast interconnect (NVLink). Best inside one node.';
+    } else if (mode==='pp'){
+      const total = G*(MB+G-1), busy = G*MB, bubbles = total-busy;
+      const util = ((busy/total)*100).toFixed(0);
+      stats.innerHTML = statTile((MB+G-1)+'','time slots (fill+steady+drain)')
+        + statTile(bubbles+'','bubble slots (idle)')
+        + statTile(util+'%','GPU utilization')
+        + statTile(MB+'','micro-batches');
+      note.innerHTML = 'Pipeline parallel needs almost no per-layer comm, but fill/drain <b>bubbles</b> waste '
+        + bubbles + ' GPU-slots. More micro-batches shrink the bubble fraction — utilization here is ' + util
+        + '%. Good <b>across</b> nodes where interconnect is slow.';
+    } else {
+      const half = Math.max(1, Math.floor(G/2));
+      stats.innerHTML = statTile(half+'','prefill GPUs')
+        + statTile((G-half)+'','decode GPUs')
+        + statTile('1','KV cache handoff')
+        + statTile('0','prefill↔decode interference');
+      note.innerHTML = 'Prefill is compute-bound and bursty; decode is memory-bound and steady. Splitting them means a '
+        + 'giant prompt no longer stalls everyone else\'s token stream — at the cost of <b>shipping the KV cache</b> between pools.';
+    }
+  }
+  function statTile(v,k){ return `<div class="viz-stat"><div class="v viz-mono">${v}</div><div class="k">${k}</div></div>`; }
+
+  function render() {
+    clear();
+    if (mode==='tp') drawTP(); else if (mode==='pp') drawPP(); else drawDD();
+    chrome();
+    scrub.max = maxStep();
+    scrub.value = step;
+    let label;
+    if (mode==='dd') label = ['idle','prefill','ship KV','decode'][step] || '';
+    else label = step===0 ? 'start' : `step ${step} / ${maxStep()}`;
+    document.getElementById('readout').textContent = label;
+  }
+
+  function next(){ if (step < maxStep()){ step++; render(); } else stop(); }
+  function stop(){ if (timer){ clearInterval(timer); timer=null; document.getElementById('play').textContent='▶ Play'; } }
+  function play(){ if (timer) return stop(); document.getElementById('play').textContent='❚❚ Pause'; timer=setInterval(next, mode==='dd'?900:600); }
+
+  function setMode(m){
+    mode = m; step = 0; stop();
+    document.querySelectorAll('[data-mode]').forEach(b => {
+      b.classList.toggle('viz-btn--primary', b.dataset.mode===m);
+    });
+    render();
+  }
+
+  document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); next(); };
+  document.getElementById('reset').onclick = () => { stop(); step = 0; render(); };
+  scrub.oninput = () => { stop(); step = +scrub.value; render(); };
+  window.addEventListener('resize', render);
+  setMode('tp');
+})();
+</script>

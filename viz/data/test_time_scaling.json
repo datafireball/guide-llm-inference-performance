@@ -1,0 +1,23 @@
+{
+  "task": "GSM8K math word problems (self-consistency)",
+  "prompt": "If a train travels 60 km in 45 min, what is its speed in km/h?",
+  "tokens_per_sample": 320,
+  "results": [
+    { "n": 1,  "total_tokens": 320,   "wall_s": 0.9 },
+    { "n": 2,  "total_tokens": 640,   "wall_s": 1.7 },
+    { "n": 4,  "total_tokens": 1280,  "wall_s": 3.3 },
+    { "n": 8,  "total_tokens": 2560,  "wall_s": 6.5 },
+    { "n": 16, "total_tokens": 5120,  "wall_s": 12.9 },
+    { "n": 32, "total_tokens": 10240, "wall_s": 25.7 },
+    { "n": 64, "total_tokens": 20480, "wall_s": 51.4 }
+  ],
+  "accuracy_by_n": [
+    { "n": 1,  "acc": 0.61 },
+    { "n": 2,  "acc": 0.68 },
+    { "n": 4,  "acc": 0.76 },
+    { "n": 8,  "acc": 0.82 },
+    { "n": 16, "acc": 0.86 },
+    { "n": 32, "acc": 0.88 },
+    { "n": 64, "acc": 0.89 }
+  ]
+}

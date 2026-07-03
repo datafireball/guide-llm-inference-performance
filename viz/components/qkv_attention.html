@@ -1,0 +1,434 @@
+<!-- qkv_attention — FLAGSHIP COMPONENT: self-attention with real GPT-2 weights.
+     Contract: window.VIZ_DATA = {
+       tokens: string[], layer: int, n_heads: int,
+       attn: number[head][query][key],   // causal, each query row sums to 1 over keys<=query
+       model?: string }
+     Walks the full pipeline for a short sentence:
+       tokens -> (Q,K,V projections) -> scores QKᵀ/√dₖ -> causal softmax -> weighted sum of V.
+     The N×N heatmap and the per-query distribution are the stars. Self-contained, no libs;
+     colors come from the injected theme.css (sequential blue ramp --seq-100..700). -->
+
+<div class="viz-root">
+  <p class="viz-title">Self-attention, weight by weight — a real GPT-2 head at work</p>
+  <p class="viz-sub">Every token builds a <b>query</b>, and every token offers a <b>key</b>; their match
+    becomes <span class="viz-mono">softmax(QKᵀ/√d<sub>k</sub>)</span>, a probability distribution over the
+    past. Pick a <b>head</b>, then hover or step a <b>query</b> token to see exactly where its attention goes.</p>
+
+  <!-- head selector + layer badge -->
+  <div class="viz-controls" style="margin-bottom:4px">
+    <span class="viz-readout" style="color:var(--text-muted)">layer</span>
+    <span class="qkv-badge viz-mono" id="layerBadge">5</span>
+    <span class="viz-readout" style="color:var(--text-muted);margin-left:6px">head</span>
+    <span id="headBtns" style="display:inline-flex;gap:4px;flex-wrap:wrap"></span>
+  </div>
+  <div class="viz-readout" id="headRole" style="margin:2px 0 8px;color:var(--text-secondary)"></div>
+
+  <!-- query step controls -->
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play queries</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="qReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-row">
+    <!-- ============ HEATMAP (core) ============ -->
+    <div class="viz-col viz-card" style="flex:1.55 1 420px">
+      <div class="qkv-panel-title">Attention matrix <span class="viz-muted">· rows = query, cols = key</span></div>
+      <div style="overflow-x:auto">
+        <svg id="svgHeat" role="img" aria-label="attention heatmap, query rows by key columns"></svg>
+      </div>
+      <div class="viz-legend" style="align-items:center;margin-top:6px">
+        <span style="gap:8px">
+          <i class="qkv-ramp" aria-hidden="true"></i>
+          <span class="viz-muted">weight&nbsp; 0</span>
+          <span class="viz-muted" style="margin-left:36px">1</span>
+        </span>
+        <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>
+          masked — a query can't see the future (causal)</span>
+      </div>
+    </div>
+
+    <!-- ============ EXPLAINER ============ -->
+    <div class="viz-col viz-card" style="flex:1 1 240px">
+      <div class="qkv-panel-title">What the math does</div>
+      <div class="qkv-eq viz-mono">
+        Attention(Q,K,V) = softmax<span style="color:var(--text-muted)">(</span>
+        <span style="color:var(--role-compute)">QKᵀ</span>
+        <span style="color:var(--text-muted)"> / </span>√d<sub>k</sub>
+        <span style="color:var(--text-muted)">)</span> · <span style="color:var(--role-cache)">V</span>
+      </div>
+      <ul class="qkv-notes">
+        <li><b style="color:var(--role-compute)">Q — query</b> what the current token is looking for.</li>
+        <li><b style="color:var(--role-compute)">K — key</b> what each earlier token advertises as a match.</li>
+        <li><b>QKᵀ / √d<sub>k</sub></b> dot-product match score; the √d<sub>k</sub> keeps values stable.</li>
+        <li><b>softmax</b> turns scores into weights that sum to 1 — over past tokens only (causal mask).</li>
+        <li><b style="color:var(--role-cache)">V — value</b> the payload each token carries; the weights blend
+          them into this position's context vector.</li>
+      </ul>
+      <div class="qkv-insight" id="insight"></div>
+    </div>
+  </div>
+
+  <div class="viz-row" style="margin-top:14px">
+    <!-- ============ ATTENTION FLOW (arcs) ============ -->
+    <div class="viz-col viz-card" style="flex:1.2 1 360px">
+      <div class="qkv-panel-title">Where query <span class="viz-mono" id="flowQTok"></span> looks
+        <span class="viz-muted">· arc width ∝ weight</span></div>
+      <div style="overflow-x:auto">
+        <svg id="svgFlow" role="img" aria-label="attention arcs from the query token to key tokens"></svg>
+      </div>
+    </div>
+
+    <!-- ============ PER-QUERY DISTRIBUTION ============ -->
+    <div class="viz-col viz-card" style="flex:1 1 280px">
+      <div class="qkv-panel-title">Attention distribution
+        <span class="viz-muted">· weights over keys, sum = 100%</span></div>
+      <svg id="svgBars" role="img" aria-label="bar chart of attention weight over key tokens"></svg>
+    </div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px">
+    This is one head of one layer. GPT-2 small stacks <b>12 layers × 12 heads</b>; each head learns a
+    different relation — some copy the previous token, some park on the first token as a no-op "sink,"
+    others chase content matches. <span class="viz-muted" id="modelNote"></span></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<style>
+  .qkv-badge { background:var(--surface-2); border:1px solid var(--border); border-radius:6px;
+    padding:1px 8px; font-size:12px; }
+  .qkv-headbtn { font:inherit; font-size:12px; cursor:pointer; font-family:var(--mono);
+    background:var(--surface-2); color:var(--text-secondary); border:1px solid var(--border);
+    border-radius:6px; padding:3px 7px; min-width:26px; transition:background .1s,border-color .1s,color .1s; }
+  .qkv-headbtn:hover { border-color:var(--series-1); }
+  .qkv-headbtn[aria-pressed="true"] { background:var(--series-1); border-color:var(--series-1); color:#fff; }
+  .qkv-panel-title { font-size:12.5px; font-weight:620; margin-bottom:9px; }
+  .qkv-ramp { width:120px; height:11px; border-radius:3px; display:inline-block; flex:none;
+    border:1px solid var(--border);
+    background:linear-gradient(90deg,var(--seq-100),var(--seq-200),var(--seq-300),
+      var(--seq-400),var(--seq-500),var(--seq-600),var(--seq-700)); }
+  .qkv-eq { font-size:14px; background:var(--surface-2); border:1px solid var(--border);
+    border-radius:8px; padding:10px 12px; text-align:center; margin-bottom:12px; line-height:1.7; }
+  .qkv-notes { margin:0; padding-left:0; list-style:none; font-size:12.5px; color:var(--text-secondary);
+    display:flex; flex-direction:column; gap:7px; }
+  .qkv-notes li { line-height:1.4; }
+  .qkv-notes b { font-weight:640; color:var(--text-primary); }
+  .qkv-insight { margin-top:12px; font-size:12.5px; color:var(--text-secondary);
+    border-left:3px solid var(--series-1); padding:6px 0 6px 10px; background:var(--surface-2);
+    border-radius:0 6px 6px 0; }
+  .qkv-insight b { color:var(--text-primary); }
+</style>
+
+<script>
+(function () {
+  const css = getComputedStyle(document.documentElement);
+  const col = (r) => css.getPropertyValue(r).trim();
+
+  // ---------- data + fallback ----------
+  const D = window.VIZ_DATA || {};
+  const tokens = (D.tokens && D.tokens.length) ? D.tokens
+    : ["The","cat","sat","on","the","mat","because","it","was","tired"];
+  const N = tokens.length;
+  const layer = (D.layer != null) ? D.layer : 5;
+  const model = D.model || "";
+
+  // Build/repair attn: attn[head][query][key], causal, rows sum to 1.
+  let attn = D.attn;
+  let nHeads = D.n_heads || (attn ? attn.length : 4);
+  function synthHead(h) {
+    // deterministic plausible causal head if data missing
+    const rows = [];
+    const mode = h % 4; // 0 prev, 1 sink, 2 self, 3 diffuse
+    for (let q = 0; q < N; q++) {
+      const logits = [];
+      for (let k = 0; k <= q; k++) {
+        let z = 0.3 * Math.cos(k * 1.3 + h);
+        if (mode === 0) z += (k === q - 1) ? 5 : 0;
+        else if (mode === 1) z += (k === 0) ? 5 : 0;
+        else if (mode === 2) z += (k === q) ? 5 : 0;
+        else z += 0.4 * k - 0.06 * (q - k) * (q - k);
+        logits.push(z);
+      }
+      const m = Math.max(...logits);
+      const e = logits.map(x => Math.exp(x - m));
+      const s = e.reduce((a, b) => a + b, 0);
+      const row = new Array(N).fill(0);
+      for (let k = 0; k <= q; k++) row[k] = e[k] / s;
+      rows.push(row);
+    }
+    return rows;
+  }
+  if (!attn || !attn.length) { attn = []; for (let h = 0; h < nHeads; h++) attn.push(synthHead(h)); }
+
+  // ---------- sequential blue ramp for magnitude ----------
+  const seqRgb = ['--seq-100','--seq-200','--seq-300','--seq-400','--seq-500','--seq-600','--seq-700']
+    .map(v => { const h = col(v).replace('#',''); return [parseInt(h.slice(0,2),16),parseInt(h.slice(2,4),16),parseInt(h.slice(4,6),16)]; });
+  function ramp(t) {
+    t = Math.max(0, Math.min(1, Math.pow(t, 0.55)));   // gamma lifts small weights into view
+    const x = t * (seqRgb.length - 1), i = Math.floor(x), f = x - i;
+    const a = seqRgb[i], b = seqRgb[Math.min(i + 1, seqRgb.length - 1)];
+    return `rgb(${Math.round(a[0]+(b[0]-a[0])*f)},${Math.round(a[1]+(b[1]-a[1])*f)},${Math.round(a[2]+(b[2]-a[2])*f)})`;
+  }
+  const inkFor = (w) => (Math.pow(w, 0.55) > 0.62 ? '#fff' : col('--text-secondary'));
+
+  // ---------- head role auto-detection (for the explainer) ----------
+  function headRole(h) {
+    const A = attn[h];
+    let prev = 0, sink = 0, self = 0, cnt = 0;
+    for (let q = 1; q < N; q++) { prev += A[q][q-1]||0; sink += A[q][0]||0; self += A[q][q]||0; cnt++; }
+    prev /= cnt; sink /= cnt; self /= cnt;
+    const cands = [["previous-token", prev, "copies from the token just before"],
+                   ["first-token sink", sink, 'parks weight on the first token — a near no-op "attention sink"'],
+                   ["self / current", self, "keeps attention on the current token"]];
+    cands.sort((a,b) => b[1] - a[1]);
+    if (cands[0][1] < 0.34) return ["content / diffuse", 0, "spreads weight across several relevant tokens"];
+    return cands[0];
+  }
+
+  // ---------- DOM ----------
+  const tip = document.getElementById('tip');
+  const svgHeat = document.getElementById('svgHeat');
+  const svgFlow = document.getElementById('svgFlow');
+  const svgBars = document.getElementById('svgBars');
+  const scrub = document.getElementById('scrub');
+  scrub.max = N - 1;
+  document.getElementById('layerBadge').textContent = layer;
+  document.getElementById('modelNote').textContent = model ? `Weights from a ${model} forward pass.` : '';
+
+  function showTip(e, htmlStr) {
+    tip.innerHTML = htmlStr; tip.style.opacity = 1;
+    tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px';
+  }
+  const hideTip = () => tip.style.opacity = 0;
+
+  // ---------- state ----------
+  let head = 0;
+  let pinnedQ = 0;     // set by step / click
+  let hoverQ = null;   // set by hover; overrides pinned for the readouts
+  const activeQ = () => (hoverQ != null ? hoverQ : pinnedQ);
+
+  // ---------- head buttons ----------
+  const headBtns = document.getElementById('headBtns');
+  for (let h = 0; h < nHeads; h++) {
+    const b = document.createElement('button');
+    b.className = 'qkv-headbtn'; b.textContent = h; b.setAttribute('aria-pressed', h === head);
+    const role = headRole(h);
+    b.title = `head ${h}: ${role[0]}`;
+    b.onclick = () => { head = h; renderAll(); };
+    headBtns.appendChild(b);
+  }
+  function syncHeadBtns() {
+    [...headBtns.children].forEach((b, h) => b.setAttribute('aria-pressed', h === head));
+  }
+
+  // ================= HEATMAP =================
+  function drawHeat() {
+    const A = attn[head];
+    const cell = 34, gap = 3, padL = 96, padT = 84, padR = 8, padB = 8;
+    const gridW = N * cell + (N - 1) * gap;
+    const W = padL + gridW + padR, H = padT + gridW + padB;
+    svgHeat.setAttribute('width', W); svgHeat.setAttribute('height', H);
+    svgHeat.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const aq = activeQ();
+    let s = '';
+
+    // corner labels
+    s += `<text x="${padL - 8}" y="${padT - 60}" text-anchor="end" style="font-size:11px;fill:var(--text-muted)">query ↓</text>`;
+    s += `<text x="${padL}" y="${padT - 60}" style="font-size:11px;fill:var(--text-muted)">key →</text>`;
+
+    // key (column) token labels along the top, rotated
+    for (let k = 0; k < N; k++) {
+      const cx = padL + k * (cell + gap) + cell / 2;
+      s += `<text x="${cx}" y="${padT - 8}" transform="rotate(-45 ${cx} ${padT - 8})" `
+        + `text-anchor="start" style="font-size:11px;fill:var(--text-secondary)">${esc(tokens[k])}</text>`;
+    }
+    // query (row) token labels on the left
+    for (let q = 0; q < N; q++) {
+      const cy = padT + q * (cell + gap) + cell / 2 + 3;
+      const on = q === aq;
+      s += `<text x="${padL - 10}" y="${cy}" text-anchor="end" `
+        + `style="font-size:11.5px;font-weight:${on?700:400};fill:${on?'var(--series-1)':'var(--text-secondary)'}">`
+        + `${esc(tokens[q])}</text>`;
+    }
+
+    // cells
+    for (let q = 0; q < N; q++) {
+      for (let k = 0; k < N; k++) {
+        const x = padL + k * (cell + gap), y = padT + q * (cell + gap);
+        if (k > q) {   // masked / future
+          s += `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="5" `
+            + `fill="var(--surface-2)" stroke="var(--border)" stroke-dasharray="2 3" fill-opacity="0.5"></rect>`;
+          continue;
+        }
+        const w = A[q][k] || 0;
+        const pct = Math.round(w * 100);
+        s += `<g class="hcell" data-q="${q}" data-k="${k}">`
+          + `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="5" `
+          + `fill="${ramp(w)}" stroke="var(--surface-1)" stroke-width="1"></rect>`
+          + (pct >= 5 ? `<text x="${x+cell/2}" y="${y+cell/2+3.5}" text-anchor="middle" `
+              + `style="font-size:10px;fill:${inkFor(w)};pointer-events:none">${pct}</text>` : '')
+          + `</g>`;
+      }
+    }
+    // active query row outline (drawn last, on top)
+    if (aq != null) {
+      const y = padT + aq * (cell + gap);
+      const rowW = (aq + 1) * cell + aq * gap;
+      s += `<rect x="${padL - 1.5}" y="${y - 1.5}" width="${rowW + 3}" height="${cell + 3}" rx="7" `
+        + `fill="none" stroke="var(--series-1)" stroke-width="2" pointer-events="none"></rect>`;
+    }
+    svgHeat.innerHTML = s;
+
+    svgHeat.querySelectorAll('.hcell').forEach(g => {
+      const q = +g.dataset.q, k = +g.dataset.k;
+      g.style.cursor = 'pointer';
+      g.addEventListener('mousemove', (e) => {
+        showTip(e, `q<b>${q}</b> “${esc(tokens[q])}” → k<b>${k}</b> “${esc(tokens[k])}”`
+          + `<br>weight <b>${(attn[head][q][k]*100).toFixed(1)}%</b>`);
+        if (hoverQ !== q) { hoverQ = q; refreshQueryViews(); }
+      });
+      g.addEventListener('mouseleave', () => { hideTip(); });
+      g.addEventListener('click', () => { pinnedQ = q; stop(); refreshQueryViews(); });
+    });
+  }
+  // attach once: clearing the hover-preview when the pointer leaves the heatmap
+  svgHeat.addEventListener('mouseleave', () => { if (hoverQ != null) { hoverQ = null; refreshQueryViews(); } });
+
+  // ================= ATTENTION FLOW (arcs) =================
+  function drawFlow() {
+    const A = attn[head], q = activeQ();
+    const row = A[q];
+    const padX = 14, topPad = 78, tokY = 96, W = svgFlow.clientWidth || (svgFlow.parentElement.clientWidth - 2) || 520;
+    const usable = Math.max(240, W - padX * 2);
+    const step = usable / Math.max(1, N - 1);
+    const cx = (i) => padX + i * step;
+    const H = tokY + 34;
+    svgFlow.setAttribute('width', '100%'); svgFlow.setAttribute('height', H);
+    svgFlow.setAttribute('viewBox', `0 0 ${Math.max(W, usable + padX*2)} ${H}`);
+    let s = '';
+    const maxW = Math.max(...row.filter((_, k) => k <= q), 1e-6);
+
+    // arcs from query token down-curve to each key
+    for (let k = 0; k <= q; k++) {
+      const w = row[k]; if (w <= 0) continue;
+      const x0 = cx(q), x1 = cx(k);
+      const midY = topPad - 30 - 34 * (w / maxW);
+      const sw = 1 + 9 * (w / maxW);
+      const opa = 0.18 + 0.7 * (w / maxW);
+      s += `<path d="M ${x0} ${topPad} C ${x0} ${midY}, ${x1} ${midY}, ${x1} ${topPad}" `
+        + `fill="none" stroke="var(--series-1)" stroke-width="${sw.toFixed(2)}" `
+        + `stroke-opacity="${opa.toFixed(2)}" stroke-linecap="round"></path>`;
+    }
+    // token cells along the strip
+    for (let i = 0; i < N; i++) {
+      const x = cx(i), isQ = i === q, isKey = i <= q;
+      const w = i <= q ? row[i] : 0;
+      const fill = isQ ? 'var(--series-1)' : (isKey ? 'var(--surface-2)' : 'var(--surface-2)');
+      const txtFill = isQ ? '#fff' : (isKey ? 'var(--text-secondary)' : 'var(--text-muted)');
+      const bw = tokW(tokens[i]);
+      s += `<g class="fcell" data-i="${i}">`
+        + `<rect x="${x - bw/2}" y="${topPad}" width="${bw}" height="22" rx="6" `
+        + `fill="${fill}" stroke="${isQ?'var(--series-1)':'var(--border)'}" `
+        + `${(!isKey)?'stroke-dasharray="2 3" opacity="0.55"':''}></rect>`
+        + `<text x="${x}" y="${topPad+15}" text-anchor="middle" style="font-size:11px;fill:${txtFill};pointer-events:none">${esc(tokens[i])}</text>`
+        + `<text x="${x}" y="${tokY+26}" text-anchor="middle" style="font-size:9px;fill:var(--text-muted);pointer-events:none">${i}</text>`
+        + `</g>`;
+    }
+    svgFlow.innerHTML = s;
+    svgFlow.querySelectorAll('.fcell').forEach(g => {
+      const i = +g.dataset.i;
+      g.style.cursor = 'pointer';
+      g.addEventListener('mousemove', (e) => {
+        if (i <= q) showTip(e, `key ${i} “${esc(tokens[i])}” · weight <b>${(row[i]*100).toFixed(1)}%</b>`);
+        else showTip(e, `“${esc(tokens[i])}” is in the future — masked for query ${q}`);
+      });
+      g.addEventListener('mouseleave', hideTip);
+      g.addEventListener('click', () => { pinnedQ = i; hoverQ = null; stop(); refreshQueryViews(); });
+    });
+  }
+  // rough text width for pill sizing (monospace-ish estimate)
+  function tokW(t) { return Math.max(26, t.length * 7 + 14); }
+
+  // ================= DISTRIBUTION BARS =================
+  function drawBars() {
+    const A = attn[head], q = activeQ(), row = A[q];
+    const rowH = 20, gap = 5, padL = 78, padR = 46, padT = 6;
+    const n = q + 1;                    // keys 0..q
+    const H = padT + n * (rowH + gap);
+    const W = svgBars.clientWidth || (svgBars.parentElement.clientWidth - 2) || 320;
+    const barMax = Math.max(120, W - padL - padR);
+    svgBars.setAttribute('width', '100%'); svgBars.setAttribute('height', H);
+    svgBars.setAttribute('viewBox', `0 0 ${Math.max(W, padL+barMax+padR)} ${H}`);
+    const maxW = Math.max(...row.slice(0, n), 1e-6);
+    let s = '';
+    for (let k = 0; k < n; k++) {
+      const w = row[k], y = padT + k * (rowH + gap);
+      const len = Math.max(2, (w / maxW) * barMax);
+      s += `<g class="bcell" data-k="${k}">`
+        + `<text x="${padL - 8}" y="${y + rowH/2 + 4}" text-anchor="end" `
+        + `style="font-size:11px;fill:var(--text-secondary)">${esc(tokens[k])}</text>`
+        + `<rect x="${padL}" y="${y}" width="${barMax}" height="${rowH}" rx="4" fill="var(--surface-2)"></rect>`
+        + `<rect x="${padL}" y="${y}" width="${len}" height="${rowH}" rx="4" fill="${ramp(w)}"></rect>`
+        + `<text x="${padL + len + 6}" y="${y + rowH/2 + 4}" `
+        + `style="font-size:10.5px;fill:var(--text-muted);font-family:var(--mono)">${(w*100).toFixed(1)}%</text>`
+        + `</g>`;
+    }
+    svgBars.innerHTML = s;
+    svgBars.querySelectorAll('.bcell').forEach(g => {
+      const k = +g.dataset.k;
+      g.addEventListener('mousemove', (e) => showTip(e,
+        `q${q} “${esc(tokens[q])}” attends to k${k} “${esc(tokens[k])}” at <b>${(row[k]*100).toFixed(1)}%</b>`));
+      g.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  // ---------- explainer insight for current head+query ----------
+  function updateInsight() {
+    const role = headRole(head);
+    document.getElementById('headRole').innerHTML =
+      `This head reads as a <b style="color:var(--series-1)">${role[0]}</b> head — it ${role[2]}.`;
+    const q = activeQ(), row = attn[head][q];
+    let best = 0; for (let k = 1; k <= q; k++) if (row[k] > row[best]) best = k;
+    const share = (row[best] * 100).toFixed(0);
+    document.getElementById('insight').innerHTML = q === 0
+      ? `Query <b>0</b> “${esc(tokens[0])}” has only itself to attend to, so all weight lands on position 0.`
+      : `For query <b>${q}</b> “${esc(tokens[q])}”, most weight (<b>${share}%</b>) goes to `
+        + `key <b>${best}</b> “${esc(tokens[best])}”.`;
+    document.getElementById('flowQTok').textContent = `${q} “${tokens[q]}”`;
+  }
+
+  // ---------- render orchestration ----------
+  function refreshQueryViews() {   // things that depend on active query only
+    drawHeat(); drawFlow(); drawBars(); updateInsight();
+    const q = activeQ();
+    document.getElementById('qReadout').textContent = `query ${q} / ${N-1}: “${tokens[q]}”`;
+    scrub.value = pinnedQ;
+  }
+  function renderAll() { syncHeadBtns(); refreshQueryViews(); }
+
+  // ---------- query step player ----------
+  let timer = null;
+  function stop() { if (timer) { clearInterval(timer); timer = null;
+    document.getElementById('play').textContent = '▶ Play queries'; } }
+  function next() { if (pinnedQ < N - 1) { pinnedQ++; hoverQ = null; refreshQueryViews(); } else stop(); }
+  function play() {
+    if (timer) return stop();
+    if (pinnedQ >= N - 1) pinnedQ = 0;
+    hoverQ = null;
+    document.getElementById('play').textContent = '❚❚ Pause';
+    timer = setInterval(next, 950);
+  }
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); hoverQ = null; if (pinnedQ < N-1) pinnedQ++; refreshQueryViews(); };
+  document.getElementById('reset').onclick = () => { stop(); pinnedQ = 0; hoverQ = null; refreshQueryViews(); };
+  scrub.oninput = () => { stop(); pinnedQ = +scrub.value; hoverQ = null; refreshQueryViews(); };
+  window.addEventListener('resize', () => { drawFlow(); drawBars(); });
+
+  function esc(t) { return String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+  renderAll();
+})();
+</script>
+</div>

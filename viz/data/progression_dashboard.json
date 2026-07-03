@@ -1,0 +1,17 @@
+{
+  "device": "RTX 3090 · GPT-2 124M · fp16 · batch varies",
+  "rows": [
+    { "module": "01-naive-baseline",   "label": "Naive baseline",        "throughput_tok_s": 27,   "total_tok_s": 27,   "ttft_ms": 41,  "peak_mem_mb": 640,  "device": "RTX 3090" },
+    { "module": "02-kv-cache",          "label": "KV cache",              "throughput_tok_s": 144,  "total_tok_s": 138,  "ttft_ms": 39,  "peak_mem_mb": 712,  "device": "RTX 3090" },
+    { "module": "03-kv-optimized",      "label": "KV cache (optimized)",  "throughput_tok_s": 166,  "total_tok_s": 159,  "ttft_ms": 38,  "peak_mem_mb": 705,  "device": "RTX 3090" },
+    { "module": "04-torch-compile",     "label": "torch.compile",         "throughput_tok_s": 301,  "total_tok_s": 287,  "ttft_ms": 812, "peak_mem_mb": 731,  "device": "RTX 3090" },
+    { "module": "05-flash-attention",   "label": "FlashAttention",        "throughput_tok_s": 352,  "total_tok_s": 338,  "ttft_ms": 780, "peak_mem_mb": 690,  "device": "RTX 3090" },
+    { "module": "06-quantization-int8", "label": "INT8 weight-only",      "throughput_tok_s": 419,  "total_tok_s": 402,  "ttft_ms": 770, "peak_mem_mb": 402,  "device": "RTX 3090" },
+    { "module": "07-gqa-mqa",           "label": "GQA / MQA heads",       "throughput_tok_s": 463,  "total_tok_s": 445,  "ttft_ms": 765, "peak_mem_mb": 388,  "device": "RTX 3090" },
+    { "module": "08-continuous-batch",  "label": "Continuous batching",   "throughput_tok_s": 1240, "total_tok_s": 1180, "ttft_ms": 190, "peak_mem_mb": 940,  "device": "RTX 3090" },
+    { "module": "09-paged-attention",   "label": "PagedAttention",        "throughput_tok_s": 1980, "total_tok_s": 1890, "ttft_ms": 175, "peak_mem_mb": 880,  "device": "RTX 3090" },
+    { "module": "10-speculative",       "label": "Speculative decoding",  "throughput_tok_s": 2760, "total_tok_s": 2610, "ttft_ms": 172, "peak_mem_mb": 1120, "device": "RTX 3090" },
+    { "module": "11-tensor-parallel",   "label": "Tensor parallel ×2",    "throughput_tok_s": 4180, "total_tok_s": 3960, "ttft_ms": 118, "peak_mem_mb": 720,  "device": "2× A100" },
+    { "module": "12-disaggregated",     "label": "Prefill/decode split",  "throughput_tok_s": 5340, "total_tok_s": 5090, "ttft_ms": 94,  "peak_mem_mb": 760,  "device": "2× A100" }
+  ]
+}

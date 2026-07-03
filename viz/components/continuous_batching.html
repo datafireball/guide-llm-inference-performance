@@ -1,0 +1,242 @@
+<!-- continuous_batching — static vs continuous (in-flight) batching on a Gantt timeline.
+     Contract: window.VIZ_DATA = { slots:int, requests:[{arrive:int,len:int}], steps:int }
+     STATIC: a fixed batch runs to completion; a finished (short) request leaves its slot
+             IDLE until the whole batch's slowest sequence finishes -> wasted GPU.
+     CONTINUOUS: finished sequences are swapped out and queued ones swapped in at the
+             token level, so every slot stays full -> higher utilization & throughput.
+     Self-contained; reads roles from injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">Static vs continuous batching: keeping the GPU slots full</p>
+  <p class="viz-sub">Each row is a GPU batch slot; the x-axis is decode steps. Batching amortizes each
+    weight read across every sequence in flight — but only if the slots stay occupied. Watch what happens
+    to a slot when a short sequence finishes.</p>
+
+  <div class="viz-controls">
+    <span class="viz-btn" id="mStatic" data-m="static">Static batching</span>
+    <span class="viz-btn viz-btn--primary" id="mCont" data-m="cont">Continuous batching</span>
+    <span style="width:10px"></span>
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="stepReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--series-1)"></i>a request (color = one sequence)</span>
+    <span><i class="viz-swatch" id="idleSw"></i>idle slot (reserved but wasted)</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>free / not yet started</span>
+  </div>
+
+  <div class="viz-card">
+    <svg id="gantt" width="100%" height="200" role="img" aria-label="batching timeline"></svg>
+  </div>
+
+  <div class="viz-stats">
+    <div class="viz-stat"><div class="v viz-mono" id="stUtil" style="color:var(--role-compute)">0%</div>
+      <div class="k">GPU utilization</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="stThru" style="color:var(--success-text)">0.00</div>
+      <div class="k">throughput (seq/step)</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="stDone">0</div>
+      <div class="k">sequences finished</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="stQueue">0</div>
+      <div class="k">queued & waiting</div></div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:6px" id="punch"></p>
+  <div class="viz-tip" id="tip"></div>
+
+<style>
+  #mStatic.on, #mCont.on { background:var(--series-1); border-color:var(--series-1); color:#fff; }
+  #gantt text.rowlab { font-size:11px; fill:var(--text-muted); }
+</style>
+
+<script>
+(function(){
+  const D = Object.assign({slots:4, requests:[], steps:24}, window.VIZ_DATA||{});
+  if(!D.requests.length){
+    D.requests=[{arrive:0,len:4},{arrive:0,len:9},{arrive:0,len:3},{arrive:0,len:6},
+      {arrive:2,len:5},{arrive:3,len:8},{arrive:4,len:3},{arrive:5,len:5}];
+  }
+  const SLOTS=D.slots, STEPS=D.steps;
+  const tip=document.getElementById('tip');
+  const svg=document.getElementById('gantt');
+
+  const sw=document.getElementById('idleSw');
+  sw.style.background='var(--role-overhead)'; sw.style.opacity='0.35';
+  sw.style.backgroundImage='repeating-linear-gradient(45deg,var(--role-overhead) 0 2px,transparent 2px 4px)';
+
+  // ---------- simulations ----------
+  function order(){ return D.requests.map((r,i)=>({...r,id:i}))
+    .sort((a,b)=>a.arrive-b.arrive||a.id-b.id); }
+
+  function simCont(){
+    const ord=order();
+    const grid=Array.from({length:SLOTS},()=>Array(STEPS).fill(null));
+    const slotFree=Array(SLOTS).fill(0), slotReq=Array(SLOTS).fill(-1);
+    const assigned=new Set(), recs={};
+    for(let t=0;t<STEPS;t++){
+      for(let s=0;s<SLOTS;s++){
+        if(t>=slotFree[s]){
+          let pick=null;
+          for(const r of ord){ if(!assigned.has(r.id)&&r.arrive<=t){ pick=r; break; } }
+          if(pick){ assigned.add(pick.id); slotFree[s]=t+pick.len; slotReq[s]=pick.id;
+            recs[pick.id]={id:pick.id,slot:s,start:t,end:t+pick.len,len:pick.len}; }
+          else slotReq[s]=-1;
+        }
+        grid[s][t]=(t<slotFree[s]&&slotReq[s]>=0)?slotReq[s]:null;
+      }
+    }
+    return {grid,recs};
+  }
+
+  function simStatic(){
+    const ord=order();
+    const grid=Array.from({length:SLOTS},()=>Array(STEPS).fill(null));
+    const recs={};
+    let ptr=0, batchStart=0;
+    while(ptr<ord.length && batchStart<STEPS){
+      const members=ord.slice(ptr,ptr+SLOTS);
+      const start=Math.max(batchStart, ...members.map(m=>m.arrive));
+      const batchMax=Math.max(...members.map(m=>m.len));
+      for(let s=0;s<SLOTS;s++){
+        const m=members[s];
+        if(m){
+          for(let t=start;t<start+m.len&&t<STEPS;t++) grid[s][t]=m.id;
+          for(let t=start+m.len;t<start+batchMax&&t<STEPS;t++) grid[s][t]='idle';
+          recs[m.id]={id:m.id,slot:s,start,end:start+m.len,len:m.len};
+        } else {
+          for(let t=start;t<start+batchMax&&t<STEPS;t++) grid[s][t]='idle';
+        }
+      }
+      batchStart=start+batchMax; ptr+=SLOTS;
+    }
+    return {grid,recs};
+  }
+
+  const SIM={static:simStatic(), cont:simCont()};
+  // makespan = last step any slot is actually computing (used to normalize utilization,
+  // so a mode that drains earlier isn't unfairly credited for its idle tail).
+  for(const m of ['static','cont']){
+    let ms=0;
+    for(let s=0;s<SLOTS;s++) for(let t=0;t<STEPS;t++)
+      if(typeof SIM[m].grid[s][t]==='number') ms=Math.max(ms,t);
+    SIM[m].makespan=ms;
+  }
+
+  // stats cumulative up to min(cur, makespan) (inclusive)
+  function stats(sim, cur){
+    const eff=Math.min(cur, sim.makespan);
+    let busy=0;
+    for(let s=0;s<SLOTS;s++) for(let t=0;t<=eff;t++) if(typeof sim.grid[s][t]==='number') busy++;
+    const cap=SLOTS*(eff+1);
+    const done=Object.values(sim.recs).filter(r=>r.end<=cur+1).length;
+    const arrived=D.requests.filter(r=>r.arrive<=cur).length;
+    const started=Object.values(sim.recs).filter(r=>r.start<=cur).length;
+    return {util:busy/cap, thru:done/(eff+1), done, queue:Math.max(0,arrived-started)};
+  }
+
+  // ---------- render ----------
+  let mode='cont', cur=0, timer=null;
+  const scrub=document.getElementById('scrub'); scrub.max=STEPS-1;
+  const seriesVar=id=>`--series-${(id%8)+1}`;
+
+  function layout(){
+    const w=svg.clientWidth||640;
+    const padL=52, padR=10, padT=10, padB=22, rowGap=4;
+    const rowH=Math.min(30, (200-padT-padB)/SLOTS)-rowGap;
+    const cw=(w-padL-padR)/STEPS;
+    return {w,padL,padR,padT,padB,rowGap,rowH,cw};
+  }
+
+  function draw(){
+    const sim=SIM[mode];
+    const L=layout();
+    const H=L.padT+SLOTS*(L.rowH+L.rowGap)+L.padB;
+    svg.setAttribute('height',H);
+    const rowY=s=>L.padT+s*(L.rowH+L.rowGap);
+    const xAt=t=>L.padL+t*L.cw;
+    let h='';
+    // defs: idle hatch
+    h+=`<defs><pattern id="idleHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`
+      +`<rect width="6" height="6" fill="var(--role-overhead)" fill-opacity="0.12"></rect>`
+      +`<line x1="0" y1="0" x2="0" y2="6" stroke="var(--role-overhead)" stroke-width="2" stroke-opacity="0.6"></line></pattern></defs>`;
+    // row tracks + labels
+    for(let s=0;s<SLOTS;s++){
+      h+=`<rect x="${L.padL}" y="${rowY(s)}" width="${STEPS*L.cw}" height="${L.rowH}" rx="4" `
+        +`fill="var(--surface-2)" stroke="var(--border)"></rect>`;
+      h+=`<text class="rowlab" x="${L.padL-8}" y="${rowY(s)+L.rowH/2+4}" text-anchor="end">slot ${s}</text>`;
+    }
+    // x ticks
+    for(let t=0;t<=STEPS;t+=Math.ceil(STEPS/12)){
+      h+=`<text x="${xAt(t)}" y="${H-6}" text-anchor="middle" style="font-size:10px;fill:var(--text-muted)">${t}</text>`;
+    }
+    // idle cells (up to cur)
+    for(let s=0;s<SLOTS;s++) for(let t=0;t<=cur;t++){
+      if(sim.grid[s][t]==='idle'){
+        h+=`<rect x="${xAt(t)+0.5}" y="${rowY(s)+2}" width="${L.cw-1}" height="${L.rowH-4}" `
+          +`fill="url(#idleHatch)"></rect>`;
+      }
+    }
+    // request bars (merged per record, clipped to cur)
+    Object.values(sim.recs).forEach(r=>{
+      const vEnd=Math.min(r.end, cur+1);
+      if(vEnd<=r.start) return;
+      const x=xAt(r.start), w=(vEnd-r.start)*L.cw;
+      const finished=r.end<=cur+1;
+      h+=`<g class="bar" data-id="${r.id}" data-slot="${r.slot}" data-start="${r.start}" data-len="${r.len}">`
+        +`<rect x="${x+0.5}" y="${rowY(r.slot)+2}" width="${Math.max(1,w-1)}" height="${L.rowH-4}" rx="3" `
+        +`fill="var(${seriesVar(r.id)})" fill-opacity="${finished?0.92:1}"></rect>`;
+      if(w>18) h+=`<text x="${x+w/2}" y="${rowY(r.slot)+L.rowH/2+4}" text-anchor="middle" `
+        +`style="font-size:10px;fill:#fff;pointer-events:none">R${r.id}</text>`;
+      h+=`</g>`;
+    });
+    // now-line
+    const nx=xAt(cur+1);
+    h+=`<line x1="${nx}" y1="${L.padT-2}" x2="${nx}" y2="${H-L.padB+2}" stroke="var(--text-muted)" stroke-dasharray="3 3" stroke-opacity="0.6"></line>`;
+    svg.innerHTML=h;
+    svg.querySelectorAll('.bar').forEach(g=>{
+      g.addEventListener('mousemove',e=>{
+        tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px';
+        tip.textContent=`R${g.dataset.id}: ${g.dataset.len} decode steps, slot ${g.dataset.slot}, started @${g.dataset.start}`;
+      });
+      g.addEventListener('mouseleave',()=>tip.style.opacity=0);
+    });
+  }
+
+  function render(){
+    draw();
+    const st=stats(SIM[mode],cur), other=stats(SIM[mode==='cont'?'static':'cont'],cur);
+    document.getElementById('stUtil').textContent=Math.round(st.util*100)+'%';
+    document.getElementById('stThru').textContent=st.thru.toFixed(2);
+    document.getElementById('stDone').textContent=st.done;
+    document.getElementById('stQueue').textContent=st.queue;
+    document.getElementById('stepReadout').textContent=`step ${cur} / ${STEPS-1}`;
+    scrub.value=cur;
+    const contU=Math.round(stats(SIM.cont,cur).util*100);
+    const statU=Math.round(stats(SIM.static,cur).util*100);
+    document.getElementById('punch').innerHTML= mode==='cont'
+      ? `Continuous keeps the freed slot busy immediately — <b style="color:var(--success-text)">${contU}%</b> utilization vs static's <b>${statU}%</b> at this step.`
+      : `In static batching, a slot that finishes early sits <b style="color:var(--role-overhead)">idle</b> until the whole batch ends — only <b>${statU}%</b> utilization (continuous would be ${contU}%).`;
+    document.querySelectorAll('#mStatic,#mCont').forEach(b=>{
+      const on=b.dataset.m===mode; b.classList.toggle('on',on);
+      b.classList.toggle('viz-btn--primary',on);
+    });
+  }
+
+  function next(){ if(cur<STEPS-1){ cur++; render(); } else stop(); }
+  function stop(){ if(timer){ clearInterval(timer); timer=null; document.getElementById('play').textContent='▶ Play'; } }
+  function play(){ if(timer) return stop();
+    document.getElementById('play').textContent='❚❚ Pause'; timer=setInterval(next,550); }
+
+  document.getElementById('play').onclick=play;
+  document.getElementById('step').onclick=()=>{ stop(); next(); };
+  document.getElementById('reset').onclick=()=>{ stop(); cur=0; render(); };
+  scrub.oninput=()=>{ stop(); cur=+scrub.value; render(); };
+  document.getElementById('mStatic').onclick=()=>{ mode='static'; render(); };
+  document.getElementById('mCont').onclick=()=>{ mode='cont'; render(); };
+  window.addEventListener('resize',render);
+  render();
+})();
+</script>

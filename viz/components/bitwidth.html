@@ -1,0 +1,216 @@
+<!-- bitwidth — quantization: fewer bits per weight => fewer bytes/token read =>
+     higher bandwidth-bound decode tok/s and smaller VRAM.
+     Contract: window.VIZ_DATA = { weights:number[], model_params_b:number, bandwidth_gbs:number }
+     (a) weight number line + quantization grid for fp16/int8/int4, with rounding-error
+         connectors and highlighted OUTLIER channels (motivating AWQ / LLM.int8()).
+     (b) VRAM bar for the model: 2 -> 1 -> 0.5 bytes/param.
+     (c) decode tok/s ceiling ∝ 1 / bytes-per-param.
+     bit levels use the --seq ramp; the memory bar uses --role-memory. -->
+
+<div class="viz-root">
+  <p class="viz-title">Quantization: fewer bits → less VRAM and a higher decode tok/s ceiling</p>
+  <p class="viz-sub">Decode is bandwidth-bound: every token streams <b>all</b> weights from VRAM, so
+    <span class="viz-mono">tok/s ≤ bandwidth ÷ bytes-per-token</span>. Storing weights in fewer bits shrinks
+    both the model and the bytes read per token. The cost is <b>rounding error</b> — worst on a few
+    <b style="color:var(--role-recompute)">outlier channels</b>, which AWQ / LLM.int8() keep in high precision.</p>
+
+  <div class="viz-controls">
+    <span class="viz-readout">precision:</span>
+    <button class="viz-btn" data-b="16">fp16</button>
+    <button class="viz-btn" data-b="8">int8</button>
+    <button class="viz-btn" data-b="4">int4</button>
+    <label style="margin-left:12px;display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary)">
+      <input type="checkbox" id="protect"> protect outliers (AWQ)</label>
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--series-1)"></i>weight value</span>
+    <span><i class="viz-swatch" style="background:var(--text-muted)"></i>quantization grid point</span>
+    <span><i class="viz-swatch" style="background:var(--role-recompute)"></i>rounding error / outlier</span>
+    <span><i class="viz-swatch" style="background:var(--role-accept)"></i>kept in fp16 (protected)</span>
+  </div>
+
+  <div class="viz-card">
+    <div class="viz-mono" style="font-size:12.5px;margin-bottom:4px" id="gridTitle">int8 grid</div>
+    <svg id="svgLine" width="100%" height="150" role="img" aria-label="weight values and quantization grid on a number line"></svg>
+    <div class="viz-stats">
+      <div class="viz-stat"><div class="v viz-mono" id="stepVal">0</div><div class="k">grid step</div></div>
+      <div class="viz-stat"><div class="v viz-mono" id="errVal" style="color:var(--role-recompute)">0</div><div class="k">mean |rounding err|</div></div>
+    </div>
+  </div>
+
+  <div class="viz-row" style="margin-top:12px">
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px">VRAM for weights (<span id="paramLbl">7</span>B model)</div>
+      <svg id="svgMem" width="100%" height="130" role="img" aria-label="VRAM usage by precision"></svg>
+    </div>
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px">Decode tok/s ceiling (bandwidth-bound)</div>
+      <svg id="svgTps" width="100%" height="130" role="img" aria-label="decode tokens per second ceiling by precision"></svg>
+    </div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:10px">
+    Halving bytes/param roughly <b>doubles</b> the tok/s ceiling and halves VRAM. Notice how a single
+    <span style="color:var(--role-recompute)">outlier</span> stretches the int4 grid so ordinary weights collapse toward
+    zero — turn on <b>protect outliers</b> to keep them in fp16 and watch the error drop.</p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const W = (D.weights && D.weights.length) ? D.weights.slice()
+    : [0.02,-0.15,0.33,-0.41,0.58,-0.62,0.44,0.71,-0.48,0.52,3.9,-4.3,2.8,-0.36,0.19,-0.29];
+  const paramsB = D.model_params_b || 7;
+  const bwGBs   = D.bandwidth_gbs || 2000;
+  const tip = document.getElementById('tip');
+
+  const bytesPer = {16:2, 8:1, 4:0.5};
+  const maxLevel = {16:null, 8:127, 4:7};
+  const seqCol   = {16:'var(--seq-200)', 8:'var(--seq-400)', 4:'var(--seq-600)'};
+  const OUT = 2.0;                       // |w| > OUT is an outlier channel
+  let bits = 8, protect = false;
+
+  const absMax = Math.max(...W.map(Math.abs));
+  const isOutlier = (w) => Math.abs(w) > OUT;
+
+  function gridRange() {
+    // symmetric range the grid must cover; AWQ excludes outliers -> finer grid
+    const pool = protect ? W.filter(w => !isOutlier(w)) : W;
+    return Math.max(1e-6, Math.max(...pool.map(Math.abs)));
+  }
+  function quant(w, R, ml) {
+    if (protect && isOutlier(w)) return w;         // kept in fp16
+    const step = R / ml;
+    const c = Math.max(-R, Math.min(R, w));        // clamp into range
+    return Math.round(c/step)*step;
+  }
+
+  // ---------- number line ----------
+  function drawLine() {
+    const svg = document.getElementById('svgLine');
+    const w = svg.clientWidth || 640, H = 150, padX = 26;
+    const Rv = absMax * 1.06;
+    const xOf = (v) => padX + (v+Rv)/(2*Rv) * (w-2*padX);
+    const axisY = 96, dotY = 44;
+    let h = '';
+    // axis
+    h += `<line x1="${padX}" y1="${axisY}" x2="${w-padX}" y2="${axisY}" stroke="var(--baseline)"></line>`;
+    for (const v of [-Rv, 0, Rv]) {
+      h += `<line x1="${xOf(v)}" y1="${axisY}" x2="${xOf(v)}" y2="${axisY+4}" stroke="var(--baseline)"></line>`;
+      h += `<text x="${xOf(v)}" y="${axisY+16}" text-anchor="middle" style="font-size:10px;fill:var(--text-muted)">${v.toFixed(1)}</text>`;
+    }
+    const R = gridRange(), ml = maxLevel[bits];
+    if (bits === 16) {
+      // continuous: shade the whole span
+      h += `<rect x="${xOf(-Rv)}" y="${axisY-5}" width="${xOf(Rv)-xOf(-Rv)}" height="10" fill="var(--text-muted)" fill-opacity="0.18"></rect>`;
+      h += `<text x="${w-padX}" y="${axisY-10}" text-anchor="end" style="font-size:10px;fill:var(--text-muted)">fp16 ≈ continuous</text>`;
+    } else {
+      // discrete grid ticks
+      const nLev = 2*ml+1;
+      if (nLev <= 51) {
+        for (let j=-ml;j<=ml;j++){ const gx = xOf(j*R/ml);
+          if (gx<padX-1||gx>w-padX+1) continue;
+          h += `<line x1="${gx}" y1="${axisY-8}" x2="${gx}" y2="${axisY+8}" stroke="var(--text-muted)" stroke-opacity="0.55"></line>`;
+        }
+      } else {
+        // too many to draw individually — band + label
+        const gL = xOf(-R), gR = xOf(R);
+        h += `<rect x="${gL}" y="${axisY-6}" width="${gR-gL}" height="12" fill="var(--text-muted)" fill-opacity="0.16"></rect>`;
+        for (let j=-ml;j<=ml;j+=Math.ceil(nLev/40)){ const gx = xOf(j*R/ml);
+          h += `<line x1="${gx}" y1="${axisY-6}" x2="${gx}" y2="${axisY+6}" stroke="var(--text-muted)" stroke-opacity="0.4"></line>`;
+        }
+      }
+      h += `<text x="${w-padX}" y="${axisY-11}" text-anchor="end" style="font-size:10px;fill:var(--text-muted)">${nLev} levels · step ${(R/ml).toFixed(3)}</text>`;
+    }
+    // weights + error connectors
+    let errSum = 0, errN = 0;
+    for (const wv of W) {
+      const q = quant(wv, R, bits===16?1:ml);
+      const err = Math.abs(wv - q);
+      const out = isOutlier(wv), prot = protect && out;
+      if (!prot) { errSum += err; errN++; }
+      const xw = xOf(wv), xq = xOf(bits===16?wv:q);
+      const col = prot ? 'var(--role-accept)' : out ? 'var(--role-recompute)' : 'var(--series-1)';
+      // connector dot -> grid point
+      if (bits !== 16 && err > 1e-4 && !prot)
+        h += `<line x1="${xw}" y1="${dotY+5}" x2="${xq}" y2="${axisY}" stroke="var(--role-recompute)" stroke-width="1.3" marker-end="url(#eh)"></line>`;
+      else
+        h += `<line x1="${xw}" y1="${dotY+5}" x2="${xq}" y2="${axisY}" stroke="var(--border)" stroke-width="1"></line>`;
+      h += `<circle class="wdot" data-w="${wv}" data-q="${q.toFixed(3)}" data-o="${out?1:0}" data-p="${prot?1:0}" `
+         + `cx="${xw}" cy="${dotY}" r="4.5" fill="${col}"></circle>`;
+      if (out) h += `<text x="${xw}" y="${dotY-9}" text-anchor="middle" style="font-size:9px;fill:${prot?'var(--success-text)':'var(--role-recompute)'}">${prot?'fp16':'outlier'}</text>`;
+    }
+    h += `<defs><marker id="eh" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="var(--role-recompute)"></path></marker></defs>`;
+    h += `<text x="${padX}" y="${dotY-20}" style="font-size:10.5px;fill:var(--text-muted)">weight values (one row of a weight matrix)</text>`;
+    svg.innerHTML = h;
+    svg.querySelectorAll('.wdot').forEach(el => {
+      el.addEventListener('mousemove', e => { tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px';
+        tip.style.top=(e.clientY+12)+'px';
+        const o=el.dataset.o==='1', p=el.dataset.p==='1';
+        tip.textContent = `w=${(+el.dataset.w).toFixed(3)} → q=${p?'fp16 (exact)':el.dataset.q}`
+          + (o?(p?'  · outlier kept high-precision':'  · OUTLIER — stretches the grid'):''); });
+      el.addEventListener('mouseleave', () => tip.style.opacity=0);
+    });
+    document.getElementById('gridTitle').textContent =
+      (bits===16?'fp16':'int'+bits)+' grid' + (protect?'  ·  outliers protected (AWQ)':'');
+    document.getElementById('stepVal').textContent = bits===16 ? '—' : (R/ml).toFixed(3);
+    document.getElementById('errVal').textContent = bits===16 ? '0.000' : (errN?errSum/errN:0).toFixed(3);
+  }
+
+  // ---------- memory bar ----------
+  function drawMem() {
+    const svg = document.getElementById('svgMem');
+    const w = svg.clientWidth || 300, padL = 44, padR = 44, y0 = 14, bh = 26, gap = 12;
+    const gbOf = (b) => paramsB * bytesPer[b];   // GB
+    const maxGB = paramsB * 2;
+    const xW = w - padL - padR;
+    let h = '';
+    [16,8,4].forEach((b,i) => {
+      const gb = gbOf(b), y = y0 + i*(bh+gap), bw = xW * gb/maxGB;
+      const sel = b===bits;
+      h += `<text x="${padL-6}" y="${y+bh/2+4}" text-anchor="end" style="font-size:11px;fill:${sel?'var(--text-primary)':'var(--text-muted)'};font-weight:${sel?650:400}">${b===16?'fp16':'int'+b}</text>`;
+      h += `<rect x="${padL}" y="${y}" width="${xW}" height="${bh}" rx="4" fill="var(--surface-2)"></rect>`;
+      h += `<rect x="${padL}" y="${y}" width="${bw}" height="${bh}" rx="4" fill="var(--role-memory)" fill-opacity="${sel?1:0.4}"></rect>`;
+      h += `<text x="${padL+bw+6}" y="${y+bh/2+4}" style="font-size:11px;fill:${sel?'var(--text-primary)':'var(--text-muted)'}" class="viz-mono">${gb.toFixed(1)} GB</text>`;
+    });
+    svg.innerHTML = h;
+  }
+
+  // ---------- tok/s ceiling ----------
+  function drawTps() {
+    const svg = document.getElementById('svgTps');
+    const w = svg.clientWidth || 300, padL = 44, padR = 52, y0 = 14, bh = 26, gap = 12;
+    const tpsOf = (b) => bwGBs / (paramsB * bytesPer[b]);
+    const maxT = tpsOf(4);
+    const xW = w - padL - padR;
+    let h = '';
+    [16,8,4].forEach((b,i) => {
+      const t = tpsOf(b), y = y0 + i*(bh+gap), bw = xW * t/maxT;
+      const sel = b===bits;
+      h += `<text x="${padL-6}" y="${y+bh/2+4}" text-anchor="end" style="font-size:11px;fill:${sel?'var(--text-primary)':'var(--text-muted)'};font-weight:${sel?650:400}">${b===16?'fp16':'int'+b}</text>`;
+      h += `<rect x="${padL}" y="${y}" width="${xW}" height="${bh}" rx="4" fill="var(--surface-2)"></rect>`;
+      h += `<rect x="${padL}" y="${y}" width="${bw}" height="${bh}" rx="4" fill="${seqCol[b]}" fill-opacity="${sel?1:0.55}"></rect>`;
+      h += `<text x="${padL+bw+6}" y="${y+bh/2+4}" style="font-size:11px;fill:${sel?'var(--text-primary)':'var(--text-muted)'}" class="viz-mono">${t.toFixed(0)} tok/s</text>`;
+    });
+    svg.innerHTML = h;
+  }
+
+  function renderAll(){ drawLine(); drawMem(); drawTps(); syncBtns(); }
+  function syncBtns(){
+    document.querySelectorAll('.viz-btn[data-b]').forEach(btn => {
+      const on = +btn.dataset.b === bits;
+      btn.classList.toggle('viz-btn--primary', on);
+    });
+  }
+
+  document.querySelectorAll('.viz-btn[data-b]').forEach(btn => {
+    btn.onclick = () => { bits = +btn.dataset.b; renderAll(); };
+  });
+  document.getElementById('protect').onchange = (e) => { protect = e.target.checked; drawLine(); };
+  document.getElementById('paramLbl').textContent = paramsB;
+  window.addEventListener('resize', renderAll);
+  renderAll();
+})();
+</script>

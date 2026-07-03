@@ -1,0 +1,259 @@
+<!-- spec_decode — speculative decoding, round by round.
+     Contract: window.VIZ_DATA = {
+       k: int,
+       mean_accept_per_pass: number,
+       draft_model?: string, target_model?: string,
+       rounds: [{ proposed: string[], accepted: int, bonus: string }]
+     }
+     Each round: a small DRAFT model proposes k tokens autoregressively; the big TARGET
+     model verifies all k in ONE forward pass. The longest correct prefix is accepted
+     (green), the first mismatch is rejected (red) and resampled by the target into a
+     "bonus" token; anything after the mismatch is discarded (muted). Several tokens
+     land per expensive target pass -> lower latency, identical output distribution.
+     Self-contained; reads roles from the injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">Speculative decoding: many tokens per expensive target pass</p>
+  <p class="viz-sub">A cheap <b>draft</b> model guesses <b id="kLabel">k</b> tokens ahead; the big
+    <b>target</b> model checks them all in <b>one</b> forward pass. It keeps the longest correct
+    prefix, fixes the first wrong guess for free (the <b>bonus</b> token), and throws away the rest.
+    Same output as plain decoding — just fewer big passes.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="roundReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-accept)"></i>accepted prefix (draft was right)</span>
+    <span><i class="viz-swatch" style="background:var(--role-reject)"></i>rejected — first mismatch</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>discarded (after mismatch)</span>
+    <span><i class="viz-swatch" style="background:var(--series-1)"></i>bonus token (resampled by target)</span>
+  </div>
+
+  <div class="viz-row">
+    <div class="viz-col viz-card" style="flex:2 1 340px">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:10px;color:var(--text-secondary)">
+        Round <span id="roundNo" style="color:var(--text-primary)">1</span> —
+        draft proposes <span id="draftName" class="viz-muted"></span>, target verifies
+        <span id="targetName" class="viz-muted"></span></div>
+      <svg id="svgRound" width="100%" height="120" role="img" aria-label="proposed tokens and the target verdict"></svg>
+      <div class="viz-mono" id="verdict" style="font-size:12px;margin-top:8px;color:var(--text-secondary);min-height:16px"></div>
+    </div>
+
+    <div class="viz-col viz-card" style="flex:1 1 200px">
+      <div class="viz-mono" style="font-size:12px;margin-bottom:10px;color:var(--text-muted)">GENERATED SO FAR</div>
+      <div id="stream" class="viz-mono" style="font-size:13px;line-height:1.9;min-height:60px"></div>
+    </div>
+  </div>
+
+  <div class="viz-stats">
+    <div class="viz-stat">
+      <div class="v viz-mono" id="gauge" style="color:var(--success-text)">0.00</div>
+      <div class="k">tokens / target pass</div></div>
+    <div class="viz-stat">
+      <div class="v viz-mono" id="totalTok">0</div>
+      <div class="k">tokens generated</div></div>
+    <div class="viz-stat">
+      <div class="v viz-mono" id="passes">0</div>
+      <div class="k">target passes</div></div>
+    <div class="viz-stat">
+      <div class="v viz-mono" id="speedup" style="color:var(--success-text)">1.0×</div>
+      <div class="k">≈ speedup vs plain</div></div>
+  </div>
+
+  <!-- tokens/pass gauge bar -->
+  <div class="viz-card" style="padding:12px 14px">
+    <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-muted);margin-bottom:6px">
+      <span>mean tokens accepted per target pass (running)</span>
+      <span class="viz-mono" id="gaugeTip">1 = no speedup · k+1 = perfect</span>
+    </div>
+    <svg id="svgGauge" width="100%" height="26" role="img" aria-label="mean tokens per target pass gauge"></svg>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px">
+    Speedup ≈ <b>mean tokens / target pass</b>: when the draft is usually right you generate several
+    tokens for the price of one big forward pass. The ceiling is <span class="viz-mono">k+1</span>
+    (all k drafts accepted, plus the bonus). Cheaper drafts &amp; better draft/target agreement push
+    the gauge toward that ceiling. <span class="viz-muted" id="modelNote"></span></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const fallback = {
+    k: 4, mean_accept_per_pass: 3.88,
+    draft_model: "gpt2-small (draft)", target_model: "gpt2-large (target)",
+    rounds: [
+      { proposed: ["The","quick","brown","dog"],     accepted: 3, bonus: "fox" },
+      { proposed: ["jumps","over","a","fence"],       accepted: 2, bonus: "the" },
+      { proposed: ["lazy","dog","while","the"],       accepted: 4, bonus: "sun" },
+      { proposed: ["sets","slowly","behind","the"],   accepted: 4, bonus: "distant" },
+      { proposed: ["hills",",","and","birds"],        accepted: 1, bonus: "mountains" },
+      { proposed: ["as","the","river","flows"],       accepted: 4, bonus: "quietly" },
+      { proposed: ["through","the","green","valley"], accepted: 3, bonus: "wide" },
+      { proposed: ["toward","the","open","sea"],      accepted: 2, bonus: "distant" }
+    ]
+  };
+  const rounds = (D.rounds && D.rounds.length) ? D.rounds : fallback.rounds;
+  const K = D.k || fallback.k;
+  const R = rounds.length;
+
+  document.getElementById('kLabel').textContent = K;
+  document.getElementById('draftName').textContent = D.draft_model || fallback.draft_model;
+  document.getElementById('targetName').textContent = D.target_model || fallback.target_model;
+  document.getElementById('modelNote').textContent =
+    (D.draft_model || D.target_model) ? 'Rounds from a real draft/target run.' : '';
+
+  const tip = document.getElementById('tip');
+  const svg = document.getElementById('svgRound');
+  const svgG = document.getElementById('svgGauge');
+  const scrub = document.getElementById('scrub');
+  scrub.max = R;              // 0 = nothing yet, 1..R = after that round
+
+  function showTip(e, txt) {
+    tip.style.opacity = 1;
+    tip.style.left = (e.clientX + 12) + 'px';
+    tip.style.top = (e.clientY + 12) + 'px';
+    tip.textContent = txt;
+  }
+  const hideTip = () => tip.style.opacity = 0;
+
+  // cumulative stats up to and including `r` rounds (r in 0..R)
+  function cum(r) {
+    let toks = 0;
+    for (let i = 0; i < r; i++) toks += rounds[i].accepted + 1; // accepted prefix + bonus
+    return { tokens: toks, passes: r };
+  }
+  // full generated token stream up to r rounds, tagged accept/bonus
+  function streamTokens(r) {
+    const out = [];
+    for (let i = 0; i < r; i++) {
+      const rd = rounds[i];
+      for (let j = 0; j < rd.accepted; j++) out.push({ t: rd.proposed[j], kind: 'accept' });
+      out.push({ t: rd.bonus, kind: 'bonus' });
+    }
+    return out;
+  }
+
+  function drawRound(r) {
+    // r is 1..R -> show that round; r==0 -> show round 1 in "pending" state (nothing decided)
+    const idx = Math.max(0, r - 1);
+    const rd = rounds[idx];
+    const decided = r > 0;
+    document.getElementById('roundNo').textContent = idx + 1;
+
+    const W = svg.clientWidth || 560;
+    const n = K + 1;                       // k proposed + 1 bonus slot
+    const gap = 8, padL = 4, padT = 30;
+    const cw = Math.min(96, Math.max(48, (W - padL*2 - gap*(n-1)) / n));
+    const ch = 40;
+    svg.setAttribute('height', padT + ch + 30);
+
+    let h = '';
+    h += `<text x="${padL}" y="16" style="font-size:11px;fill:var(--text-muted)">draft proposes ${K} tokens →   then one target pass verifies</text>`;
+    for (let j = 0; j < K; j++) {
+      const x = padL + j * (cw + gap);
+      let fill = 'var(--surface-2)', stroke = 'var(--border)', tcol = 'var(--text-primary)', op = 1;
+      let status = 'proposed';
+      if (decided) {
+        if (j < rd.accepted) { fill = 'var(--role-accept)'; stroke = 'var(--role-accept)'; tcol = '#fff'; status = 'accepted'; }
+        else if (j === rd.accepted) { fill = 'var(--role-reject)'; stroke = 'var(--role-reject)'; tcol = '#fff'; status = 'rejected (first mismatch)'; }
+        else { op = 0.4; status = 'discarded (after mismatch)'; }
+      }
+      const word = rd.proposed[j] || '';
+      h += `<g class="tok" data-tip="draft #${j+1}: “${word}” — ${status}">`
+        + `<rect x="${x}" y="${padT}" width="${cw}" height="${ch}" rx="7" fill="${fill}" fill-opacity="${op}" stroke="${stroke}"/>`
+        + `<text x="${x+cw/2}" y="${padT+ch/2+4}" text-anchor="middle" style="font-family:var(--mono);font-size:12px;fill:${op<1?'var(--text-muted)':tcol}">${esc(word)}</text>`
+        + `<text x="${x+cw/2}" y="${padT+ch+15}" text-anchor="middle" style="font-size:9.5px;fill:var(--text-muted)">draft ${j+1}</text>`
+        + `</g>`;
+    }
+    // bonus slot
+    const bx = padL + K * (cw + gap);
+    if (decided) {
+      h += `<g class="tok" data-tip="bonus: “${rd.bonus}” — target resamples the first mismatch (free)">`
+        + `<rect x="${bx}" y="${padT}" width="${cw}" height="${ch}" rx="7" fill="var(--series-1)" stroke="var(--series-1)"/>`
+        + `<text x="${bx+cw/2}" y="${padT+ch/2+4}" text-anchor="middle" style="font-family:var(--mono);font-size:12px;fill:#fff">${esc(rd.bonus)}</text>`
+        + `<text x="${bx+cw/2}" y="${padT+ch+15}" text-anchor="middle" style="font-size:9.5px;fill:var(--series-1)">bonus</text>`
+        + `</g>`;
+    } else {
+      h += `<rect x="${bx}" y="${padT}" width="${cw}" height="${ch}" rx="7" fill="var(--surface-2)" stroke="var(--border)" stroke-dasharray="3 3"/>`
+        + `<text x="${bx+cw/2}" y="${padT+ch/2+4}" text-anchor="middle" style="font-size:11px;fill:var(--text-muted)">?</text>`
+        + `<text x="${bx+cw/2}" y="${padT+ch+15}" text-anchor="middle" style="font-size:9.5px;fill:var(--text-muted)">bonus</text>`;
+    }
+    svg.innerHTML = h;
+    svg.querySelectorAll('.tok').forEach(g => {
+      g.addEventListener('mousemove', e => showTip(e, g.dataset.tip));
+      g.addEventListener('mouseleave', hideTip);
+    });
+
+    // verdict line
+    const vEl = document.getElementById('verdict');
+    if (!decided) vEl.textContent = 'press Step to run the target verification →';
+    else if (rd.accepted === K) vEl.innerHTML = `<span style="color:var(--success-text)">all ${K} drafts accepted</span> → ${K+1} tokens this pass (with bonus).`;
+    else vEl.innerHTML = `accepted <span style="color:var(--success-text)">${rd.accepted}</span>, rejected at draft ${rd.accepted+1}, bonus “<b>${esc(rd.bonus)}</b>” → ${rd.accepted+1} tokens this pass.`;
+  }
+
+  function drawGauge(mean) {
+    const W = svgG.clientWidth || 560, H = 26;
+    const max = K + 1;
+    const frac = Math.max(0, Math.min(1, mean / max));
+    let h = '';
+    // track
+    h += `<rect x="0" y="7" width="${W}" height="12" rx="6" fill="var(--surface-2)" stroke="var(--border)"/>`;
+    // fill
+    h += `<rect x="0" y="7" width="${(W*frac).toFixed(1)}" height="12" rx="6" fill="var(--role-accept)"/>`;
+    // ticks at 1 (no speedup) and k+1 (max)
+    for (let t = 1; t <= max; t++) {
+      const x = W * (t / max);
+      h += `<line x1="${x}" y1="4" x2="${x}" y2="22" stroke="var(--baseline)" stroke-width="1"/>`;
+      h += `<text x="${Math.min(x, W-8)}" y="26" text-anchor="middle" style="font-size:9px;fill:var(--text-muted)">${t}×</text>`;
+    }
+    // marker
+    h += `<circle cx="${(W*frac).toFixed(1)}" cy="13" r="5" fill="var(--surface-1)" stroke="var(--success-text)" stroke-width="2"/>`;
+    svgG.innerHTML = h;
+  }
+
+  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  function renderStream(r) {
+    const el = document.getElementById('stream');
+    const toks = streamTokens(r);
+    if (!toks.length) { el.innerHTML = '<span class="viz-muted">—</span>'; return; }
+    el.innerHTML = toks.map(t => {
+      const c = t.kind === 'bonus' ? 'var(--series-1)' : 'var(--success-text)';
+      return `<span style="color:${c}">${esc(t.t)}</span>`;
+    }).join(' ');
+  }
+
+  let r = 0, timer = null;
+  function render() {
+    drawRound(r);
+    renderStream(r);
+    const c = cum(r);
+    const mean = c.passes ? c.tokens / c.passes : 0;
+    document.getElementById('gauge').textContent = mean.toFixed(2);
+    document.getElementById('totalTok').textContent = c.tokens;
+    document.getElementById('passes').textContent = c.passes;
+    document.getElementById('speedup').textContent = (mean || 1).toFixed(2) + '×';
+    document.getElementById('roundReadout').textContent =
+      r === 0 ? 'ready — round 1 pending' : `round ${r} / ${R}`;
+    drawGauge(mean);
+    scrub.value = r;
+  }
+  function next(){ if (r < R){ r++; render(); } else stop(); }
+  function stop(){ if (timer){ clearInterval(timer); timer=null; document.getElementById('play').textContent='▶ Play'; } }
+  function play(){ if (timer) return stop(); document.getElementById('play').textContent='❚❚ Pause'; timer=setInterval(next, 1100); }
+
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); next(); };
+  document.getElementById('reset').onclick = () => { stop(); r = 0; render(); };
+  scrub.oninput = () => { stop(); r = +scrub.value; render(); };
+  window.addEventListener('resize', render);
+  render();
+})();
+</script>

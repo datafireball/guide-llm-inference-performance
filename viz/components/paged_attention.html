@@ -1,0 +1,332 @@
+<!-- paged_attention — PagedAttention (vLLM) manages the KV cache like OS virtual memory.
+     Contract: window.VIZ_DATA = { page_size:int, pool_pages:int, sequences:[{tokens:int, shares_prefix?:bool}],
+                                   max_len?:int, shared_prefix_tokens?:int }
+     NAIVE  : each sequence pre-reserves one contiguous max_len KV block -> huge internal
+              fragmentation (reserved-but-unused), so few sequences fit.
+     PAGED  : KV split into fixed-size PAGES, allocated on demand, non-contiguous, via a
+              per-sequence block table; identical prefixes are shared copy-on-write.
+     Self-contained; reads roles from injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">PagedAttention: the KV cache as virtual memory</p>
+  <p class="viz-sub">Naive serving reserves one contiguous max-length block per sequence — most of it sits
+    empty. PagedAttention splits the cache into small fixed pages, hands them out on demand, and lets
+    sequences with the same prefix <b>share</b> pages copy-on-write. Press Step to grow every sequence
+    by one page.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="stepReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-row">
+    <!-- NAIVE -->
+    <div class="viz-col viz-card" style="flex:1 1 300px">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-recompute)">
+        ✗ Naive — contiguous max-length reservation</div>
+      <div id="naiveBars"></div>
+      <div class="frag" style="margin-top:12px">
+        <div class="frag-lab"><span>internal fragmentation</span>
+          <b class="viz-mono" id="naiveFrag" style="color:var(--role-recompute)">–</b></div>
+        <div class="frag-track"><div class="frag-fill" id="naiveFragBar"
+          style="background:var(--role-recompute)"></div></div>
+      </div>
+      <div class="viz-stats" style="margin-top:10px">
+        <div class="viz-stat"><div class="v viz-mono" id="naiveFit" style="color:var(--role-recompute)">–</div>
+          <div class="k">sequences that fit</div></div>
+      </div>
+    </div>
+
+    <!-- PAGED -->
+    <div class="viz-col viz-card" style="flex:1.2 1 320px">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-cache)">
+        ✓ Paged — on-demand pages + shared prefixes</div>
+      <div class="viz-muted" style="font-size:11px;margin-bottom:4px">physical page pool
+        <span id="poolMeta"></span></div>
+      <svg id="pool" width="100%" role="img" aria-label="physical page pool"></svg>
+
+      <div style="margin-top:10px">
+        <div class="viz-muted" style="font-size:11px;margin-bottom:4px">inspect block table:</div>
+        <div id="seqChips" class="chips"></div>
+        <div id="blockTable" class="btable"></div>
+      </div>
+
+      <div class="frag" style="margin-top:12px">
+        <div class="frag-lab"><span>internal fragmentation</span>
+          <b class="viz-mono" id="pagedFrag" style="color:var(--role-cache)">–</b></div>
+        <div class="frag-track"><div class="frag-fill" id="pagedFragBar"
+          style="background:var(--role-cache)"></div></div>
+      </div>
+      <div class="viz-stats" style="margin-top:10px">
+        <div class="viz-stat"><div class="v viz-mono" id="pagedFit" style="color:var(--success-text)">–</div>
+          <div class="k">sequences that fit</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="pagedShared">0</div>
+          <div class="k">pages shared (COW)</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--series-1)"></i>a sequence's pages (color = sequence)</span>
+    <span><i class="viz-swatch" id="rampSw"></i>inspected sequence (page order)</span>
+    <span><i class="viz-swatch" id="shareSw"></i>shared prefix (copy-on-write)</span>
+    <span><i class="viz-swatch" id="wasteSw"></i>reserved but unused</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>free page</span>
+  </div>
+
+  <div class="viz-tip" id="tip"></div>
+
+<style>
+  .frag-track { height:12px; background:var(--surface-2); border:1px solid var(--border);
+    border-radius:5px; overflow:hidden; }
+  .frag-fill { height:100%; width:0; transition:width .4s ease; border-radius:4px 0 0 4px; }
+  .frag-lab { display:flex; justify-content:space-between; font-size:11.5px; color:var(--text-secondary);
+    margin-bottom:4px; }
+  .nb-row { display:flex; align-items:center; gap:8px; margin:5px 0; font-size:11px; }
+  .nb-row .nm { width:34px; color:var(--text-secondary); font-family:var(--mono); }
+  .nb-bar { position:relative; flex:1; height:15px; background:var(--surface-2);
+    border:1px solid var(--border); border-radius:4px; overflow:hidden; }
+  .nb-used { position:absolute; left:0; top:0; bottom:0; transition:width .4s ease; }
+  .nb-waste { position:absolute; top:0; bottom:0; right:0;
+    background-image:repeating-linear-gradient(45deg,var(--role-recompute) 0 2px,transparent 2px 5px);
+    opacity:.6; }
+  .nb-row.dead { opacity:.4; }
+  .nb-row.dead .nb-bar { background:transparent; border-style:dashed; }
+  .chips { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px; }
+  .chip { font-size:11px; font-family:var(--mono); padding:2px 7px; border-radius:12px; cursor:pointer;
+    border:1px solid var(--border); background:var(--surface-2); display:inline-flex; align-items:center; gap:5px; }
+  .chip .dot { width:9px; height:9px; border-radius:50%; }
+  .chip.on { border-color:var(--text-primary); font-weight:650; }
+  .btable { display:flex; flex-wrap:wrap; gap:4px; font-size:10.5px; font-family:var(--mono);
+    min-height:20px; }
+  .bt-cell { padding:2px 6px; border-radius:4px; border:1px solid var(--border);
+    background:var(--surface-2); color:var(--text-secondary); }
+  .bt-cell b { color:var(--text-primary); }
+  .pool g.pg text { font-size:9px; fill:var(--text-muted); }
+</style>
+
+<script>
+(function(){
+  const D = Object.assign({page_size:16, pool_pages:64, max_len:256, shared_prefix_tokens:64, sequences:[]},
+    window.VIZ_DATA||{});
+  if(!D.sequences.length) D.sequences=[{tokens:94},{tokens:126,shares_prefix:true},
+    {tokens:80,shares_prefix:true},{tokens:110},{tokens:144},{tokens:64},{tokens:174},{tokens:96}];
+  const PS=D.page_size, POOL=D.pool_pages, MAXLEN=D.max_len;
+  const PREFIX_PAGES=Math.ceil(D.shared_prefix_tokens/PS);
+  const SEQ=D.sequences.map((s,i)=>({...s,id:i}));
+  const tip=document.getElementById('tip');
+
+  const seriesVar=id=>`--series-${(id%8)+1}`;
+  const RAMP=['--seq-100','--seq-200','--seq-300','--seq-400','--seq-500','--seq-600','--seq-700'];
+  const rampVar=idx=>RAMP[Math.min(RAMP.length-1,idx)];
+
+  // legend swatches
+  document.getElementById('rampSw').style.background='var(--seq-400)';
+  document.getElementById('shareSw').style.background='var(--role-cache)';
+  document.getElementById('shareSw').style.backgroundImage=
+    'repeating-linear-gradient(45deg,rgba(255,255,255,.7) 0 2px,transparent 2px 4px)';
+  const ws=document.getElementById('wasteSw');
+  ws.style.background='transparent';
+  ws.style.backgroundImage='repeating-linear-gradient(45deg,var(--role-recompute) 0 2px,transparent 2px 5px)';
+  document.getElementById('poolMeta').textContent=
+    `— ${POOL} pages × ${PS} tokens = ${(POOL*PS).toLocaleString()} token slots`;
+
+  const maxTokens=Math.max(...SEQ.map(s=>s.tokens));
+  const MAXSTEP=Math.ceil(maxTokens/PS);
+  const tokensAt=(s,step)=>Math.min(s.tokens, step*PS);
+
+  // ---- paged allocation timeline (deterministic, round-robin free list => scattered) ----
+  const owner = SEQ.find(s=>s.shares_prefix) || null; // first shares_prefix seq = prefix source
+  const blockTable = SEQ.map(()=>[]);   // per seq: [{phys, shared, logical}]
+  const physInfo = {};                  // phys -> {owner, logical, step}
+  let sharedCount=0;
+  (function build(){
+    let free=0;
+    for(let step=1; step<=MAXSTEP; step++){
+      for(const s of SEQ){
+        const need=Math.ceil(tokensAt(s,step)/PS);
+        while(blockTable[s.id].length < need){
+          const logical=blockTable[s.id].length;
+          const sharing = owner && s.shares_prefix && s.id!==owner.id && logical<PREFIX_PAGES;
+          if(sharing){
+            const src=blockTable[owner.id][logical];
+            blockTable[s.id].push({phys:src.phys, shared:true, logical});
+            sharedCount++;
+          } else {
+            const phys=free++;
+            blockTable[s.id].push({phys, shared:false, logical});
+            physInfo[phys]={owner:s.id, logical, step};
+          }
+        }
+      }
+    }
+  })();
+
+  // ---- naive: how many contiguous max_len blocks fit in the same physical pool ----
+  const naiveFit=Math.floor((POOL*PS)/MAXLEN);
+
+  // ---- pool grid layout ----
+  const svg=document.getElementById('pool');
+  const cols = POOL<=64?8:16;
+  const rows = Math.ceil(POOL/cols);
+  const cell=30, gap=4, pad=2;
+  svg.setAttribute('viewBox',`0 0 ${cols*(cell+gap)} ${rows*(cell+gap)}`);
+  svg.style.maxWidth=(cols*(cell+gap))+'px';
+
+  let cur=MAXSTEP, inspect=(owner? owner.id: 0), timer=null;
+  // default-inspect a sharer to showcase COW if present
+  const sharer=SEQ.find(s=>s.shares_prefix && (!owner||s.id!==owner.id));
+  if(sharer) inspect=sharer.id;
+
+  function allocatedPhys(step){ // set of phys pages live at step, w/ used tokens
+    const live={};
+    for(const s of SEQ){
+      const need=Math.ceil(tokensAt(s,step)/PS);
+      for(let i=0;i<need;i++){
+        const bt=blockTable[s.id][i]; if(!bt) continue;
+        const used=Math.min(PS, tokensAt(s,step) - i*PS);
+        if(!(bt.phys in live)) live[bt.phys]={owner:physInfo[bt.phys]?physInfo[bt.phys].owner:s.id,
+          logical: physInfo[bt.phys]?physInfo[bt.phys].logical:i, used, shared:false};
+        // a shared page may be referenced by two sequences — keep the larger fill
+        live[bt.phys].used=Math.max(live[bt.phys].used, used);
+      }
+    }
+    // flag shared pages (referenced by a sharer)
+    for(const s of SEQ) for(const bt of blockTable[s.id])
+      if(bt.shared && live[bt.phys]) live[bt.phys].shared=true;
+    return live;
+  }
+
+  function drawPool(){
+    const live=allocatedPhys(cur);
+    const insPhys=new Set(blockTable[inspect].map(b=>b.phys));
+    let h='';
+    for(let p=0;p<POOL;p++){
+      const r=Math.floor(p/cols), c=p%cols;
+      const x=c*(cell+gap), y=r*(cell+gap);
+      const info=live[p];
+      let fill='var(--surface-2)', stroke='var(--border)', sw=1, extra='';
+      if(info){
+        const isIns=insPhys.has(p);
+        if(isIns){
+          fill=`var(${rampVar(info.logical)})`; stroke='var(--text-primary)'; sw=1.6;
+        } else {
+          fill=`var(${seriesVar(info.owner)})`;
+        }
+        if(info.shared){
+          extra=`<line x1="${x+3}" y1="${y+3}" x2="${x+cell-3}" y2="${y+cell-3}" stroke="rgba(255,255,255,.8)" stroke-width="1.4"></line>`
+               +`<text x="${x+cell/2}" y="${y+cell/2+4}" text-anchor="middle" style="fill:#fff;font-size:11px">⇄</text>`;
+        }
+      }
+      h+=`<g class="pg" data-p="${p}">`
+        +`<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="5" fill="${fill}" `
+        +`fill-opacity="${info? (insPhys.has(p)?1:0.9):0.55}" stroke="${stroke}" stroke-width="${sw}"></rect>`
+        +extra+`</g>`;
+    }
+    svg.innerHTML=h;
+    svg.querySelectorAll('.pg').forEach(g=>{
+      g.addEventListener('mousemove',e=>{
+        const p=+g.dataset.p, info=allocatedPhys(cur)[p];
+        tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px';
+        tip.textContent=info? `phys page ${p}: seq ${info.owner}, logical pg ${info.logical}`
+          +`, ${info.used}/${PS} tokens${info.shared?' · shared (COW)':''}` : `phys page ${p}: free`;
+      });
+      g.addEventListener('mouseleave',()=>tip.style.opacity=0);
+    });
+  }
+
+  // ---- naive bars ----
+  function drawNaive(){
+    let h='';
+    SEQ.forEach(s=>{
+      const fits = s.id < naiveFit;
+      const tk=tokensAt(s,cur);
+      const usedPct=Math.min(100, tk/MAXLEN*100);
+      if(fits){
+        h+=`<div class="nb-row" title="seq ${s.id}: ${tk}/${MAXLEN} tokens used">`
+          +`<span class="nm">s${s.id}</span>`
+          +`<div class="nb-bar"><div class="nb-used" style="width:${usedPct}%;background:var(${seriesVar(s.id)})"></div>`
+          +`<div class="nb-waste" style="width:${(100-usedPct)}%"></div></div></div>`;
+      } else {
+        h+=`<div class="nb-row dead" title="seq ${s.id} cannot fit — pool exhausted by reservations">`
+          +`<span class="nm">s${s.id}</span>`
+          +`<div class="nb-bar"></div><span style="font-size:10px;color:var(--role-recompute)">✗ no room</span></div>`;
+      }
+    });
+    document.getElementById('naiveBars').innerHTML=h;
+  }
+
+  // ---- block table for inspected seq ----
+  function drawBlockTable(){
+    const need=Math.ceil(tokensAt(SEQ[inspect],cur)/PS);
+    let h='';
+    for(let i=0;i<need;i++){
+      const bt=blockTable[inspect][i]; if(!bt) continue;
+      h+=`<span class="bt-cell">L${i}→<b>P${bt.phys}</b>${bt.shared?' <span style="color:var(--role-cache)">⇄</span>':''}</span>`;
+    }
+    if(!need) h='<span class="viz-muted" style="font-size:10.5px">no pages yet</span>';
+    document.getElementById('blockTable').innerHTML=h;
+  }
+
+  function drawChips(){
+    let h='';
+    SEQ.forEach(s=>{
+      h+=`<span class="chip ${s.id===inspect?'on':''}" data-id="${s.id}">`
+        +`<span class="dot" style="background:var(${seriesVar(s.id)})"></span>s${s.id}`
+        +`${s.shares_prefix?' ⇄':''}</span>`;
+    });
+    const w=document.getElementById('seqChips'); w.innerHTML=h;
+    w.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{ inspect=+c.dataset.id; render(); });
+  }
+
+  // ---- fragmentation + fit ----
+  function computeStats(){
+    // naive
+    const placed=SEQ.filter(s=>s.id<naiveFit);
+    const reserved=placed.length*MAXLEN;
+    const usedN=placed.reduce((a,s)=>a+tokensAt(s,cur),0);
+    const naiveFrag = reserved? (reserved-usedN)/reserved : 0;
+    // paged
+    const live=allocatedPhys(cur);
+    const pages=Object.keys(live).length;
+    const alloc=pages*PS;
+    const usedP=Object.values(live).reduce((a,v)=>a+v.used,0);
+    const pagedFrag = alloc? (alloc-usedP)/alloc : 0;
+    const pagedShared=Object.values(live).filter(v=>v.shared).length;
+    // paged fit: every requested seq fits as long as pages<=POOL
+    const pagedFits = pages<=POOL ? SEQ.length : Math.floor(POOL/1);
+    return {naiveFrag, pagedFrag, pagedShared, pagedFits};
+  }
+
+  const scrub=document.getElementById('scrub'); scrub.max=MAXSTEP;
+  function render(){
+    drawPool(); drawNaive(); drawChips(); drawBlockTable();
+    const st=computeStats();
+    document.getElementById('naiveFrag').textContent=Math.round(st.naiveFrag*100)+'%';
+    document.getElementById('naiveFragBar').style.width=(st.naiveFrag*100)+'%';
+    document.getElementById('pagedFrag').textContent=(st.pagedFrag*100).toFixed(st.pagedFrag<0.1?1:0)+'%';
+    document.getElementById('pagedFragBar').style.width=Math.max(1,st.pagedFrag*100)+'%';
+    document.getElementById('naiveFit').textContent=`${naiveFit} / ${SEQ.length}`;
+    document.getElementById('pagedFit').textContent=`${st.pagedFits} / ${SEQ.length}`;
+    document.getElementById('pagedShared').textContent=st.pagedShared;
+    document.getElementById('stepReadout').textContent=
+      cur===0?'empty':`grown to page ${cur} / ${MAXSTEP} (~${cur*PS} tokens/seq)`;
+    scrub.value=cur;
+  }
+
+  function next(){ if(cur<MAXSTEP){ cur++; render(); } else stop(); }
+  function stop(){ if(timer){ clearInterval(timer); timer=null; document.getElementById('play').textContent='▶ Play'; } }
+  function play(){ if(timer) return stop();
+    if(cur>=MAXSTEP) cur=0;
+    document.getElementById('play').textContent='❚❚ Pause'; timer=setInterval(next,650); }
+
+  document.getElementById('play').onclick=play;
+  document.getElementById('step').onclick=()=>{ stop(); next(); };
+  document.getElementById('reset').onclick=()=>{ stop(); cur=0; render(); };
+  scrub.oninput=()=>{ stop(); cur=+scrub.value; render(); };
+  render();
+})();
+</script>

@@ -1,0 +1,164 @@
+<!-- kv_cache_fill — REFERENCE COMPONENT (pattern for all others).
+     Contract: window.VIZ_DATA = { tokens: string[], n_prompt: int, model?: string }
+     Shows, step by step, which K/V vectors get COMPUTED each decode step:
+       left  (naive) : every step recomputes all past positions -> O(n^2), counter explodes
+       right (cached): every step computes only the new token   -> O(1),   counter crawls
+     Fully self-contained: no external libs. Reads roles from the injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">KV cache: what actually gets recomputed each decode step</p>
+  <p class="viz-sub">Each square is one token's key/value vectors at one position.
+    Press <span class="viz-kbd">Step</span> to generate the next token and watch which
+    K/V must be computed — <b>naive</b> redoes all of them, <b>cached</b> reuses the past.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="stepReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-recompute)"></i>computed this step</span>
+    <span><i class="viz-swatch" style="background:var(--role-cache)"></i>read from cache (free)</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>not yet generated</span>
+  </div>
+
+  <div class="viz-row">
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-recompute)">
+        ✗ Naive — recompute all K/V every step</div>
+      <svg id="svgNaive" width="100%" height="150" role="img" aria-label="naive KV recompute grid"></svg>
+      <div class="viz-stats">
+        <div class="viz-stat"><div class="v viz-mono" id="naiveTotal">0</div>
+          <div class="k">K/V computed</div></div>
+      </div>
+    </div>
+    <div class="viz-col viz-card">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px;color:var(--role-cache)">
+        ✓ Cached — compute only the new token</div>
+      <svg id="svgCached" width="100%" height="150" role="img" aria-label="cached KV grid"></svg>
+      <div class="viz-stats">
+        <div class="viz-stat"><div class="v viz-mono" id="cachedTotal">0</div>
+          <div class="k">K/V computed</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="speedup" style="color:var(--success-text)">1.0×</div>
+          <div class="k">less work</div></div>
+      </div>
+    </div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px">
+    Prompt = first <b id="npLabel"></b> tokens (one prefill pass). After that, naive work grows with
+    sequence length while cached work stays flat — that gap is the ~5× real-model speedup, and it
+    widens with every token. <span class="viz-muted" id="modelNote"></span></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const tokens = (D.tokens && D.tokens.length) ? D.tokens
+    : "In the beginning the universe was very small and then it grew".split(" ");
+  const nPrompt = Math.min(D.n_prompt || 5, tokens.length - 1);
+  const N = tokens.length;
+  const maxStep = N - nPrompt;           // number of decode steps after prefill
+  const css = getComputedStyle(document.documentElement);
+  const col = (r) => css.getPropertyValue(r).trim();
+
+  const tip = document.getElementById('tip');
+  const svgN = document.getElementById('svgNaive');
+  const svgC = document.getElementById('svgCached');
+  const scrub = document.getElementById('scrub');
+  scrub.max = maxStep;
+  document.getElementById('npLabel').textContent = nPrompt;
+  document.getElementById('modelNote').textContent =
+    D.model ? `Tokens from a real ${D.model} run.` : '';
+
+  const cell = 26, gap = 4, padL = 6, padT = 26;
+  function layout(svg) {
+    const perRow = Math.min(N, Math.max(8, Math.floor((svg.clientWidth - padL) / (cell + gap))));
+    return perRow;
+  }
+
+  function draw(svg, step, cached) {
+    const perRow = layout(svg);
+    const rows = Math.ceil(N / perRow);
+    svg.setAttribute('height', padT + rows * (cell + gap) + 6);
+    // position count present so far = nPrompt + step (0..maxStep)
+    const present = nPrompt + step;
+    let html = '';
+    html += `<text x="${padL}" y="14" style="font-size:11px;fill:var(--text-muted)">position →</text>`;
+    for (let i = 0; i < N; i++) {
+      const r = Math.floor(i / perRow), c = i % perRow;
+      const x = padL + c * (cell + gap), y = padT + r * (cell + gap);
+      let fill = 'var(--surface-2)', stroke = 'var(--border)', op = 1;
+      const isPresent = i < present;
+      if (!isPresent) { fill = 'var(--surface-2)'; op = 0.5; }
+      else if (!cached) {
+        // naive: on this step every present cell is (re)computed
+        fill = 'var(--role-recompute)';
+      } else {
+        // cached: only the newest position computed this step; rest are cached
+        const newest = present - 1;
+        fill = (i === newest && step > 0) ? 'var(--role-recompute)' : 'var(--role-cache)';
+        if (step === 0) fill = 'var(--role-cache)'; // prefill fills cache
+      }
+      html += `<g class="kvc" data-i="${i}" data-present="${isPresent}">`
+        + `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="5" `
+        + `fill="${fill}" fill-opacity="${op}" stroke="${stroke}"></rect>`
+        + `<text x="${x + cell/2}" y="${y + cell/2 + 3}" text-anchor="middle" `
+        + `style="font-size:10px;fill:var(--text-muted)">${i}</text></g>`;
+    }
+    svg.innerHTML = html;
+    // tooltips
+    svg.querySelectorAll('.kvc').forEach(g => {
+      g.addEventListener('mousemove', (e) => {
+        const i = +g.dataset.i;
+        tip.style.opacity = 1;
+        tip.style.left = (e.clientX + 12) + 'px';
+        tip.style.top = (e.clientY + 12) + 'px';
+        tip.textContent = `pos ${i}: “${tokens[i]}”`;
+      });
+      g.addEventListener('mouseleave', () => tip.style.opacity = 0);
+    });
+  }
+
+  // cumulative K/V computed after `step` decode steps (step 0 = prefill)
+  function naiveTotal(step) {
+    // prefill computes nPrompt; each decode step t recomputes (nPrompt+t) positions
+    let t = nPrompt;
+    for (let s = 1; s <= step; s++) t += (nPrompt + s);
+    return t;
+  }
+  function cachedTotal(step) { return nPrompt + step; } // prefill + 1 per step
+
+  let step = 0, timer = null;
+  function render() {
+    draw(svgN, step, false);
+    draw(svgC, step, true);
+    const nt = naiveTotal(step), ct = cachedTotal(step);
+    document.getElementById('naiveTotal').textContent = nt.toLocaleString();
+    document.getElementById('cachedTotal').textContent = ct.toLocaleString();
+    document.getElementById('speedup').textContent = (nt / ct).toFixed(1) + '×';
+    document.getElementById('stepReadout').textContent =
+      step === 0 ? 'prefill (prompt)' : `decode step ${step} / ${maxStep}`;
+    scrub.value = step;
+  }
+  function next() { if (step < maxStep) { step++; render(); } else stop(); }
+  function stop() { if (timer) { clearInterval(timer); timer = null;
+    document.getElementById('play').textContent = '▶ Play'; } }
+  function play() {
+    if (timer) return stop();
+    document.getElementById('play').textContent = '❚❚ Pause';
+    timer = setInterval(next, 650);
+  }
+
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); next(); };
+  document.getElementById('reset').onclick = () => { stop(); step = 0; render(); };
+  scrub.oninput = () => { stop(); step = +scrub.value; render(); };
+  window.addEventListener('resize', render);
+  render();
+})();
+</script>

@@ -1,0 +1,28 @@
+{
+  "launch_gap": 6.0,
+  "eager": [
+    {"name": "q_proj",       "dur": 3.0, "kind": "matmul"},
+    {"name": "k_proj",       "dur": 2.2, "kind": "matmul"},
+    {"name": "v_proj",       "dur": 2.2, "kind": "matmul"},
+    {"name": "rope",         "dur": 1.4, "kind": "norm"},
+    {"name": "attn_scores",  "dur": 2.4, "kind": "attn"},
+    {"name": "softmax",      "dur": 1.6, "kind": "attn"},
+    {"name": "attn_out",     "dur": 2.4, "kind": "attn"},
+    {"name": "o_proj",       "dur": 3.0, "kind": "matmul"},
+    {"name": "add_residual", "dur": 0.9, "kind": "act"},
+    {"name": "rmsnorm",      "dur": 1.4, "kind": "norm"},
+    {"name": "gate_proj",    "dur": 3.2, "kind": "matmul"},
+    {"name": "up_proj",      "dur": 3.2, "kind": "matmul"},
+    {"name": "silu_mul",     "dur": 1.5, "kind": "act"},
+    {"name": "down_proj",    "dur": 3.2, "kind": "matmul"},
+    {"name": "add_residual", "dur": 0.9, "kind": "act"},
+    {"name": "rmsnorm",      "dur": 1.4, "kind": "norm"}
+  ],
+  "compiled": [
+    {"name": "fused_qkv+rope",     "dur": 8.4, "kind": "matmul"},
+    {"name": "fused_attention",    "dur": 6.2, "kind": "attn"},
+    {"name": "fused_o+residual",   "dur": 4.1, "kind": "matmul"},
+    {"name": "fused_mlp",          "dur": 12.0, "kind": "matmul"},
+    {"name": "fused_norm+residual","dur": 3.1, "kind": "norm"}
+  ]
+}

@@ -1,0 +1,235 @@
+<!-- test_time_scaling — spend more inference compute to get better answers.
+     Contract: window.VIZ_DATA = {
+       task?: string, prompt?: string, tokens_per_sample?: int,
+       results: [{ n:int, total_tokens:int, wall_s:number }],
+       accuracy_by_n?: [{ n:int, acc:number }]   // acc in 0..1
+     }
+     best-of-N / self-consistency: sample N candidate chains from one prompt, then a
+     verifier / majority vote picks the answer. Accuracy rises with N and saturates;
+     cost rises LINEARLY (N x tokens). No dual axis: accuracy is a 0-100% curve, cost is
+     a separate bar row beneath. A slider for N drives the tree and the marked points.
+     Self-contained; reads roles from injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">Test-time scaling: buy accuracy with more samples</p>
+  <p class="viz-sub">Sample <b>N</b> independent answers from the same prompt, then let a vote or verifier
+    pick the winner. More samples → better odds the majority is right — but cost grows <b>linearly</b>
+    in N while accuracy <b>saturates</b>. Drag N and watch both.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn" id="dec">◂ fewer</button>
+    <input type="range" id="nSlider" min="0" value="2" style="flex:1;min-width:160px">
+    <button class="viz-btn" id="inc">more ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="nReadout"></span>
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--series-1)"></i>candidate chain</span>
+    <span><i class="viz-swatch" style="background:var(--role-accept)"></i>winner (majority / verifier)</span>
+    <span><i class="viz-swatch" style="background:var(--status-good)"></i>accuracy (0–100%)</span>
+    <span><i class="viz-swatch" style="background:var(--role-memory)"></i>cost (tokens generated)</span>
+  </div>
+
+  <div class="viz-row">
+    <!-- sampling tree -->
+    <div class="viz-col viz-card" style="flex:1.3 1 320px">
+      <div class="viz-mono" style="font-size:12px;margin-bottom:8px;color:var(--text-muted)">SAMPLE TREE — one prompt → N candidates → pick</div>
+      <svg id="tree" width="100%" height="240" role="img" aria-label="branching sample tree"></svg>
+      <div class="viz-mono" id="voteLine" style="font-size:12px;margin-top:6px;color:var(--text-secondary)"></div>
+    </div>
+
+    <!-- stacked mini-charts -->
+    <div class="viz-col viz-card" style="flex:1 1 280px">
+      <div class="viz-mono" style="font-size:12px;margin-bottom:8px;color:var(--text-muted)">ACCURACY vs N</div>
+      <svg id="accChart" width="100%" height="120" role="img" aria-label="accuracy versus N"></svg>
+      <div class="viz-mono" style="font-size:12px;margin:12px 0 8px;color:var(--text-muted)">COST (tokens) vs N</div>
+      <svg id="costChart" width="100%" height="96" role="img" aria-label="cost versus N"></svg>
+    </div>
+  </div>
+
+  <div class="viz-stats">
+    <div class="viz-stat"><div class="v viz-mono" id="sN">2</div><div class="k">samples (N)</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="sAcc" style="color:var(--success-text)">0%</div><div class="k">accuracy</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="sTok" style="color:var(--role-memory)">0</div><div class="k">tokens spent</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="sWall">0s</div><div class="k">wall time</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="sMargin">+0%</div><div class="k">acc gain vs N=1</div></div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px" id="task"></p>
+  <p class="viz-sub" style="margin-top:-6px">
+    <b>Tie-back:</b> cheaper tokens — KV cache, quantization, batching, speculative decoding — buy a
+    <b>bigger thinking budget at the same cost</b>. Every technique earlier in the curriculum shifts this
+    curve left: the same accuracy for fewer dollars, or more N for the same dollars.</p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const fbResults = [
+    {n:1,total_tokens:320,wall_s:0.9},{n:2,total_tokens:640,wall_s:1.7},
+    {n:4,total_tokens:1280,wall_s:3.3},{n:8,total_tokens:2560,wall_s:6.5},
+    {n:16,total_tokens:5120,wall_s:12.9},{n:32,total_tokens:10240,wall_s:25.7},
+    {n:64,total_tokens:20480,wall_s:51.4}
+  ];
+  const fbAcc = [
+    {n:1,acc:.61},{n:2,acc:.68},{n:4,acc:.76},{n:8,acc:.82},
+    {n:16,acc:.86},{n:32,acc:.88},{n:64,acc:.89}
+  ];
+  const results = (D.results && D.results.length) ? D.results.slice() : fbResults;
+  results.sort((a,b)=>a.n-b.n);
+  const accMap = {};
+  ((D.accuracy_by_n && D.accuracy_by_n.length) ? D.accuracy_by_n : fbAcc).forEach(r=>accMap[r.n]=r.acc);
+  const ns = results.map(r=>r.n);
+  const acc = (n)=> accMap[n] != null ? accMap[n] : 0.6;
+
+  const tip = document.getElementById('tip');
+  const slider = document.getElementById('nSlider');
+  slider.max = results.length - 1;
+  slider.value = Math.min(1, results.length-1);
+
+  function showTip(e, txt){ tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px'; tip.innerHTML=txt; }
+  const hideTip = () => tip.style.opacity=0;
+  const NS='http://www.w3.org/2000/svg';
+  function mk(tag,a,t){ const e=document.createElementNS(NS,tag); for(const k in a) e.setAttribute(k,a[k]); if(t!=null) e.textContent=t; return e; }
+  function bind(el,txt){ el.addEventListener('mousemove',e=>showTip(e,txt)); el.addEventListener('mouseleave',hideTip); }
+  function clr(svg){ while(svg.firstChild) svg.removeChild(svg.firstChild); }
+
+  const task = D.task || 'GSM8K math word problems (self-consistency)';
+  document.getElementById('task').innerHTML =
+    `Task: <b>${task}</b>${D.prompt?` — “<span class="viz-mono">${esc(D.prompt)}</span>”`:''}. `
+    + `Accuracy is majority-vote correctness over N samples; cost is total tokens generated.`;
+
+  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  // ---------- sample tree ----------
+  function drawTree(idx) {
+    const svg = document.getElementById('tree'); clr(svg);
+    const n = ns[idx], a = acc(n);
+    const W = svg.clientWidth || 420, H = 240;
+    svg.setAttribute('height', H);
+    const rootX = 26, rootY = H/2, forkX = 96, leafX = W-120, verX = W-46;
+    const cap = 10, shown = Math.min(n, cap);
+    // expected #correct by majority model: each candidate correct w.p. a
+    const correct = Math.max(0, Math.min(n, Math.round(a*n)));
+    // which of the shown leaves are "correct" — spread them
+    const shownCorrect = Math.round(a*shown);
+    // pick winner leaf among correct ones (middle)
+    const winner = shownCorrect>0 ? Math.floor((shown-1)/2) : -1;
+
+    // root
+    svg.appendChild(mk('circle',{cx:rootX,cy:rootY,r:9,fill:'var(--series-1)'}));
+    svg.appendChild(mk('text',{x:rootX,y:rootY-16,'text-anchor':'middle',style:'font-size:10px;fill:var(--text-secondary)'},'prompt'));
+
+    const top=24, bot=H-24, gapY = shown>1 ? (bot-top)/(shown-1) : 0;
+    for (let i=0;i<shown;i++){
+      const ly = shown>1 ? top + i*gapY : rootY;
+      const isCorrect = i < shownCorrect;
+      const isWin = i===winner;
+      const col = isWin ? 'var(--role-accept)' : 'var(--series-1)';
+      const op = isWin ? 1 : 0.55;
+      // fork edge
+      svg.appendChild(mk('path',{d:`M${forkX},${rootY} C${(forkX+leafX)/2},${rootY} ${(forkX+leafX)/2},${ly} ${leafX-46},${ly}`,fill:'none',stroke:col,'stroke-width':isWin?2.4:1.2,'stroke-opacity':op}));
+      // chain dots
+      for (let s=0;s<3;s++){
+        const cx = leafX-46 + s*18;
+        const dot = mk('circle',{cx:cx,cy:ly,r:isWin?4.5:3.2,fill:col,'fill-opacity':op});
+        svg.appendChild(dot);
+      }
+      // answer glyph
+      const g = mk('g',{});
+      g.appendChild(mk('circle',{cx:leafX+8,cy:ly,r:6,fill:col,'fill-opacity':op,stroke:isWin?'var(--role-accept)':'none','stroke-width':isWin?2:0}));
+      bind(g, `candidate ${i+1}: ${isCorrect?'agrees with the majority answer':'a different (minority) answer'}${isWin?' — selected':''}`);
+      svg.appendChild(g);
+      // verifier edge for winner
+      if (isWin){
+        svg.appendChild(mk('path',{d:`M${leafX+14},${ly} C${(leafX+verX)/2},${ly} ${(leafX+verX)/2},${rootY} ${verX-10},${rootY}`,fill:'none',stroke:'var(--role-accept)','stroke-width':2.4}));
+      }
+    }
+    if (n>cap){
+      svg.appendChild(mk('text',{x:leafX,y:H-6,'text-anchor':'middle',style:'font-size:10px;fill:var(--text-muted)'},`+${n-cap} more chains`));
+    }
+    // verifier node
+    svg.appendChild(mk('rect',{x:verX-12,y:rootY-14,width:26,height:28,rx:6,fill:'var(--surface-2)',stroke:'var(--role-accept)','stroke-width':2}));
+    svg.appendChild(mk('text',{x:verX+1,y:rootY+4,'text-anchor':'middle',style:'font-size:11px;fill:var(--success-text)'},'✓'));
+    svg.appendChild(mk('text',{x:verX,y:rootY-20,'text-anchor':'middle',style:'font-size:10px;fill:var(--text-secondary)'},'vote'));
+
+    document.getElementById('voteLine').innerHTML =
+      `Majority vote: <b style="color:var(--success-text)">${correct}</b> of ${n} candidates hit the correct answer → `
+      + (correct*2>n ? '<b style="color:var(--success-text)">correct wins</b>' : '<b style="color:var(--role-reject)">no majority</b>')
+      + `. More samples make the correct answer the reliable plurality.`;
+  }
+
+  // ---------- accuracy curve ----------
+  function drawAcc(idx) {
+    const svg = document.getElementById('accChart'); clr(svg);
+    const W = svg.clientWidth || 300, H = 120, padL=30, padR=10, padT=10, padB=22;
+    const iw = W-padL-padR, ih = H-padT-padB;
+    const xOf = i => padL + (ns.length>1 ? iw*i/(ns.length-1) : 0);
+    const yOf = v => padT + ih*(1 - v);   // v in 0..1
+    // gridlines + y labels at 0,50,100
+    [0,.5,1].forEach(v=>{
+      const y=yOf(v);
+      svg.appendChild(mk('line',{x1:padL,y1:y,x2:W-padR,y2:y,stroke:'var(--gridline)','stroke-width':1}));
+      svg.appendChild(mk('text',{x:padL-6,y:y+3,'text-anchor':'end',style:'font-size:9px;fill:var(--text-muted)'},(v*100)+'%'));
+    });
+    // line
+    let d='';
+    ns.forEach((n,i)=>{ d += (i?'L':'M') + xOf(i).toFixed(1) + ',' + yOf(acc(n)).toFixed(1) + ' '; });
+    svg.appendChild(mk('path',{d:d,fill:'none',stroke:'var(--status-good)','stroke-width':2}));
+    // markers
+    ns.forEach((n,i)=>{
+      const cur = i===idx;
+      const c = mk('circle',{cx:xOf(i),cy:yOf(acc(n)),r:cur?5:3,fill:cur?'var(--status-good)':'var(--surface-1)',stroke:'var(--status-good)','stroke-width':2});
+      bind(c,`N=${n}: accuracy ${(acc(n)*100).toFixed(0)}%`);
+      svg.appendChild(c);
+      svg.appendChild(mk('text',{x:xOf(i),y:H-6,'text-anchor':'middle',style:`font-size:9px;fill:${cur?'var(--text-primary)':'var(--text-muted)'}`},n));
+    });
+    // current guide
+    svg.appendChild(mk('line',{x1:xOf(idx),y1:padT,x2:xOf(idx),y2:H-padB,stroke:'var(--status-good)','stroke-width':1,'stroke-dasharray':'3 3','stroke-opacity':.6}));
+  }
+
+  // ---------- cost bars ----------
+  function drawCost(idx) {
+    const svg = document.getElementById('costChart'); clr(svg);
+    const W = svg.clientWidth || 300, H = 96, padL=30, padR=10, padT=8, padB=22;
+    const iw = W-padL-padR, ih = H-padT-padB;
+    const maxTok = Math.max(...results.map(r=>r.total_tokens));
+    const bw = Math.min(24, iw/results.length - 6);
+    const xOf = i => padL + (results.length>1 ? iw*i/(results.length-1) : iw/2) - bw/2;
+    // baseline
+    svg.appendChild(mk('line',{x1:padL,y1:padT+ih,x2:W-padR,y2:padT+ih,stroke:'var(--baseline)','stroke-width':1}));
+    results.forEach((r,i)=>{
+      const h = ih*(r.total_tokens/maxTok);
+      const cur = i===idx;
+      const bar = mk('rect',{x:xOf(i),y:padT+ih-h,width:bw,height:h,rx:3,fill:'var(--role-memory)','fill-opacity':cur?1:0.4});
+      bind(bar,`N=${r.n}: ${r.total_tokens.toLocaleString()} tokens · ${r.wall_s}s`);
+      svg.appendChild(bar);
+      svg.appendChild(mk('text',{x:xOf(i)+bw/2,y:H-6,'text-anchor':'middle',style:`font-size:9px;fill:${cur?'var(--text-primary)':'var(--text-muted)'}`},r.n));
+    });
+    svg.appendChild(mk('text',{x:padL-6,y:padT+8,'text-anchor':'end',style:'font-size:9px;fill:var(--text-muted)'},(maxTok/1000).toFixed(0)+'k'));
+    svg.appendChild(mk('text',{x:padL-6,y:padT+ih,'text-anchor':'end',style:'font-size:9px;fill:var(--text-muted)'},'0'));
+  }
+
+  function render() {
+    const idx = +slider.value;
+    const r = results[idx], n = ns[idx], a = acc(n);
+    drawTree(idx); drawAcc(idx); drawCost(idx);
+    document.getElementById('sN').textContent = n;
+    document.getElementById('sAcc').textContent = (a*100).toFixed(0)+'%';
+    document.getElementById('sTok').textContent = r.total_tokens.toLocaleString();
+    document.getElementById('sWall').textContent = r.wall_s+'s';
+    const gain = (a - acc(ns[0]))*100;
+    document.getElementById('sMargin').textContent = (gain>=0?'+':'') + gain.toFixed(0)+'%';
+    document.getElementById('nReadout').textContent = `N = ${n}  (${idx+1}/${results.length})`;
+  }
+
+  document.getElementById('inc').onclick = ()=>{ slider.value = Math.min(+slider.max, +slider.value+1); render(); };
+  document.getElementById('dec').onclick = ()=>{ slider.value = Math.max(0, +slider.value-1); render(); };
+  document.getElementById('reset').onclick = ()=>{ slider.value = Math.min(1, results.length-1); render(); };
+  slider.oninput = render;
+  window.addEventListener('resize', render);
+  render();
+})();
+</script>

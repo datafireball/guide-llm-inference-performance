@@ -1,0 +1,217 @@
+<!-- autoregressive_recompute — the NAIVE decode loop's O(n²) blowup.
+     Contract: window.VIZ_DATA = { tokens: string[], n_prompt: int, model?: string }
+     (same shape as kv_cache_fill, so a notebook can reuse one snapshot).
+     Without a cache, each decode step re-feeds the ENTIRE growing sequence and recomputes
+     every past position's Q/K/V + attention. Step t processes (n_prompt + t) positions, so the
+     running total is a triangular sum that grows quadratically. We flash all recomputed cells
+     each step and plot cumulative work vs step against the flat "cached" line. -->
+
+<div class="viz-root">
+  <p class="viz-title">Naive autoregressive decoding: re-doing all past work, every single step</p>
+  <p class="viz-sub">With no KV cache, generating each new token means running the <b>whole</b> sequence
+    through the model again. At decode step t the model reprocesses all <span class="viz-mono">n_prompt + t</span>
+    positions — so total work follows the triangular sum <span class="viz-mono">Σ(n_prompt+t) ≈ O(n²)</span>.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="stepReadout"></span>
+    <input type="range" id="scrub" min="0" value="0" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-recompute)"></i>recomputed this step (wasted)</span>
+    <span><i class="viz-swatch" style="background:var(--surface-2);border:1px solid var(--border)"></i>not yet generated</span>
+    <span><i class="viz-swatch" style="background:var(--role-cache)"></i>cached ideal (for contrast)</span>
+  </div>
+
+  <div class="viz-row">
+    <!-- token row + counters -->
+    <div class="viz-col viz-card" style="flex:1.15 1 340px">
+      <div class="arc-panel-title">The sequence re-fed to the model this step</div>
+      <div style="overflow-x:auto">
+        <svg id="svgSeq" role="img" aria-label="token row showing which positions are recomputed this step"></svg>
+      </div>
+      <div class="viz-stats" style="margin-top:12px">
+        <div class="viz-stat"><div class="v viz-mono" id="thisStep" style="color:var(--role-recompute)">0</div>
+          <div class="k">positions this step</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="total" style="color:var(--role-recompute)">0</div>
+          <div class="k">total processed (naive)</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="cached" style="color:var(--role-cache)">0</div>
+          <div class="k">total if cached</div></div>
+        <div class="viz-stat"><div class="v viz-mono" id="waste" style="color:var(--role-recompute)">1.0×</div>
+          <div class="k">wasted work</div></div>
+      </div>
+    </div>
+
+    <!-- cumulative work chart -->
+    <div class="viz-col viz-card" style="flex:1 1 320px">
+      <div class="arc-panel-title">Cumulative work vs. decode step
+        <span class="viz-muted">· bars = work each step</span></div>
+      <svg id="svgChart" role="img" aria-label="cumulative positions processed versus decode step"></svg>
+      <div class="viz-legend" style="margin-top:2px">
+        <span><i class="viz-swatch" style="background:var(--role-recompute)"></i>naive Σ (n²)</span>
+        <span><i class="viz-swatch" style="background:var(--role-cache)"></i>cached (linear)</span>
+      </div>
+    </div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:12px">
+    The naive curve bends upward — doubling the tokens roughly <b>quadruples</b> the work — while the
+    cached line stays straight. That growing gap is exactly what the KV cache removes by storing each
+    position's keys and values once. <span class="viz-muted" id="modelNote"></span></p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<style>
+  .arc-panel-title { font-size:12.5px; font-weight:620; margin-bottom:9px; }
+  .arc-seqcell { transition: fill .15s; }
+</style>
+
+<script>
+(function () {
+  const css = getComputedStyle(document.documentElement);
+  const col = (r) => css.getPropertyValue(r).trim();
+
+  const D = window.VIZ_DATA || {};
+  const tokens = (D.tokens && D.tokens.length) ? D.tokens
+    : "The universe began very hot and dense then expanded and cooled over time".split(" ");
+  const N = tokens.length;
+  const nPrompt = Math.min(Math.max(1, D.n_prompt || 4), N - 1);
+  const maxStep = N - nPrompt;             // decode steps after prefill (step 0 = prefill)
+  const model = D.model || "";
+
+  const tip = document.getElementById('tip');
+  const svgSeq = document.getElementById('svgSeq');
+  const svgChart = document.getElementById('svgChart');
+  const scrub = document.getElementById('scrub');
+  scrub.max = maxStep;
+  document.getElementById('modelNote').textContent = model ? `Tokens from a ${model} run.` : '';
+
+  function showTip(e, s) { tip.innerHTML = s; tip.style.opacity = 1;
+    tip.style.left = (e.clientX+12)+'px'; tip.style.top = (e.clientY+12)+'px'; }
+  const hideTip = () => tip.style.opacity = 0;
+  const esc = (t) => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+  // work bookkeeping (positions processed)
+  const perStep = (s) => (s === 0 ? nPrompt : nPrompt + s);   // positions reprocessed at step s
+  function naiveTotal(step) { let t = 0; for (let s = 0; s <= step; s++) t += perStep(s); return t; }
+  const cachedTotal = (step) => nPrompt + step;               // prefill + 1 per decode step
+
+  // ---------------- token row ----------------
+  const cell = 30, gap = 5, padL = 6, padT = 24;
+  function drawSeq(step) {
+    const present = nPrompt + step;          // positions 0..present-1 exist and get re-fed
+    const perRow = Math.max(6, Math.floor(((svgSeq.parentElement.clientWidth||520) - padL) / (cell + gap)));
+    const rows = Math.ceil(N / perRow);
+    const W = padL + Math.min(N, perRow) * (cell + gap);
+    const H = padT + rows * (cell + gap) + 4;
+    svgSeq.setAttribute('width', '100%'); svgSeq.setAttribute('height', H);
+    svgSeq.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    let s = `<text x="${padL}" y="14" style="font-size:11px;fill:var(--text-muted)">position →</text>`;
+    for (let i = 0; i < N; i++) {
+      const r = Math.floor(i / perRow), c = i % perRow;
+      const x = padL + c * (cell + gap), y = padT + r * (cell + gap);
+      const isPresent = i < present;
+      const fill = isPresent ? 'var(--role-recompute)' : 'var(--surface-2)';
+      const op = isPresent ? 1 : 0.5;
+      const ink = isPresent ? '#fff' : 'var(--text-muted)';
+      s += `<g class="arc-seqcell" data-i="${i}" data-p="${isPresent}">`
+        + `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="6" fill="${fill}" `
+        + `fill-opacity="${op}" stroke="var(--border)"></rect>`
+        + `<text x="${x+cell/2}" y="${y+cell/2+3.5}" text-anchor="middle" `
+        + `style="font-size:10px;fill:${ink};pointer-events:none">${i}</text></g>`;
+    }
+    svgSeq.innerHTML = s;
+    svgSeq.querySelectorAll('.arc-seqcell').forEach(g => {
+      const i = +g.dataset.i;
+      g.addEventListener('mousemove', (e) => showTip(e, g.dataset.p === 'true'
+        ? `pos ${i} “${esc(tokens[i])}” — <b>recomputed</b> this step`
+        : `pos ${i} “${esc(tokens[i])}” — not generated yet`));
+      g.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  // ---------------- cumulative chart ----------------
+  function drawChart(step) {
+    const W = svgChart.parentElement.clientWidth - 2 || 320, H = 210;
+    const padL = 42, padR = 12, padT = 10, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    svgChart.setAttribute('width', '100%'); svgChart.setAttribute('height', H);
+    svgChart.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const yMax = Math.max(naiveTotal(maxStep), 1);
+    const xOf = (s) => padL + (maxStep === 0 ? 0 : s / maxStep * plotW);
+    const yOf = (v) => padT + plotH - (v / yMax) * plotH;
+    let s = '';
+
+    // gridlines + y labels
+    for (let g = 0; g <= 4; g++) {
+      const v = yMax * g / 4, y = yOf(v);
+      s += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="var(--gridline)"></line>`;
+      s += `<text x="${padL-6}" y="${y+3}" text-anchor="end" style="font-size:9.5px;fill:var(--text-muted)">${Math.round(v)}</text>`;
+    }
+    // x axis label
+    s += `<text x="${padL+plotW/2}" y="${H-4}" text-anchor="middle" style="font-size:10px;fill:var(--text-muted)">decode step →</text>`;
+
+    // per-step work bars (naive), up to current step
+    const bw = Math.max(2, plotW / (maxStep + 1) * 0.6);
+    for (let st = 0; st <= step; st++) {
+      const x = xOf(st), h = (perStep(st) / yMax) * plotH;
+      s += `<rect class="cbar" data-s="${st}" x="${x-bw/2}" y="${padT+plotH-h}" width="${bw}" height="${h}" `
+        + `rx="2" fill="var(--role-recompute)" fill-opacity="0.28"></rect>`;
+    }
+    // cached cumulative line (full, faint reference)
+    let pc = '';
+    for (let st = 0; st <= maxStep; st++) pc += (st ? 'L' : 'M') + xOf(st) + ' ' + yOf(cachedTotal(st)) + ' ';
+    s += `<path d="${pc}" fill="none" stroke="var(--role-cache)" stroke-width="2" stroke-dasharray="4 3" stroke-opacity="0.9"></path>`;
+
+    // naive cumulative line (drawn up to current step) + area
+    let pn = '', area = `M ${xOf(0)} ${padT+plotH} `;
+    for (let st = 0; st <= step; st++) { pn += (st ? 'L' : 'M') + xOf(st) + ' ' + yOf(naiveTotal(st)) + ' '; area += 'L ' + xOf(st) + ' ' + yOf(naiveTotal(st)) + ' '; }
+    area += `L ${xOf(step)} ${padT+plotH} Z`;
+    s += `<path d="${area}" fill="var(--role-recompute)" fill-opacity="0.10"></path>`;
+    s += `<path d="${pn}" fill="none" stroke="var(--role-recompute)" stroke-width="2.5"></path>`;
+    // current point marker
+    s += `<circle cx="${xOf(step)}" cy="${yOf(naiveTotal(step))}" r="4" fill="var(--role-recompute)" stroke="var(--surface-1)" stroke-width="1.5"></circle>`;
+
+    svgChart.innerHTML = s;
+    svgChart.querySelectorAll('.cbar').forEach(b => {
+      const st = +b.dataset.s;
+      b.addEventListener('mousemove', (e) => showTip(e,
+        `step ${st}: reprocessed <b>${perStep(st)}</b> positions · cumulative <b>${naiveTotal(st)}</b>`));
+      b.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  // ---------------- orchestration ----------------
+  let step = 0, timer = null;
+  function render() {
+    drawSeq(step); drawChart(step);
+    const nt = naiveTotal(step), ct = cachedTotal(step);
+    document.getElementById('thisStep').textContent = perStep(step).toLocaleString();
+    document.getElementById('total').textContent = nt.toLocaleString();
+    document.getElementById('cached').textContent = ct.toLocaleString();
+    document.getElementById('waste').textContent = (nt / ct).toFixed(1) + '×';
+    document.getElementById('stepReadout').textContent =
+      step === 0 ? 'prefill (prompt)' : `decode step ${step} / ${maxStep} · token “${tokens[nPrompt+step-1]}”`;
+    scrub.value = step;
+  }
+  function stop() { if (timer) { clearInterval(timer); timer = null;
+    document.getElementById('play').textContent = '▶ Play'; } }
+  function next() { if (step < maxStep) { step++; render(); } else stop(); }
+  function play() {
+    if (timer) return stop();
+    if (step >= maxStep) step = 0;
+    document.getElementById('play').textContent = '❚❚ Pause';
+    timer = setInterval(next, 750);
+  }
+  document.getElementById('play').onclick = play;
+  document.getElementById('step').onclick = () => { stop(); next(); };
+  document.getElementById('reset').onclick = () => { stop(); step = 0; render(); };
+  scrub.oninput = () => { stop(); step = +scrub.value; render(); };
+  window.addEventListener('resize', render);
+  render();
+})();
+</script>
+</div>

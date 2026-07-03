@@ -1,0 +1,7 @@
+{
+  "n_prompt": 32,
+  "n_decode": 24,
+  "prefill_ms": 182,
+  "tpot_ms": 22,
+  "model": "Llama-3-8B fp16 · RTX 3090 (sample)"
+}

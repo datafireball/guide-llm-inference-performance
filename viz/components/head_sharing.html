@@ -1,0 +1,265 @@
+<!-- head_sharing — how attention variants shrink the KV cache by reducing n_kv_heads.
+     Contract: window.VIZ_DATA = { layers, q_heads, head_dim, seq_len, batch, gqa_groups, mla_latent }
+     (a) wiring diagram: query heads (top) -> K/V heads (bottom); MHA 1:1, GQA groups,
+         MQA all->1, MLA all->a single low-rank latent. Variant selector animates the wiring.
+     (b) sliders wired to the real formula:  KV bytes = 2 · layers · n_kv · head_dim · seq · batch · 2(fp16)
+         MLA bytes = layers · latent · seq · batch · 2(fp16)   (single compressed latent, no ×2, no head_dim)
+     Self-contained, reads roles from injected theme.css. -->
+
+<div class="viz-root">
+  <p class="viz-title">Head sharing: shrinking the KV cache by cutting K/V heads</p>
+  <p class="viz-sub">The KV cache is
+    <span class="viz-mono">2 · layers · n_kv_heads · head_dim · seq_len · batch · dtype</span>.
+    Every attention variant keeps the <b>query</b> heads but shares (or compresses) the
+    <b>key/value</b> heads. Pick a variant to animate the wiring; drag the sliders to feel the formula.</p>
+
+  <div class="viz-controls" id="variantBtns" role="tablist" aria-label="attention variant"></div>
+
+  <div class="viz-row">
+    <div class="viz-col viz-card" style="flex:1.15 1 320px">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:6px" id="wireTitle"></div>
+      <svg id="wire" width="100%" viewBox="0 0 520 240" role="img" aria-label="query to key/value head wiring"></svg>
+      <p class="viz-sub" id="variantDesc" style="margin:8px 0 0"></p>
+    </div>
+
+    <div class="viz-col viz-card" style="flex:1 1 260px">
+      <div class="viz-mono" style="font-size:12.5px;margin-bottom:8px">Model / cache dimensions</div>
+      <div id="sliders" class="sld-grid"></div>
+    </div>
+  </div>
+
+  <div class="viz-card" style="margin-top:14px">
+    <div class="viz-mono" style="font-size:12.5px;margin-bottom:4px;color:var(--role-memory)">
+      KV cache size per variant <span class="viz-muted">(fp16 · lower is better)</span></div>
+    <div id="bars"></div>
+    <div class="viz-stats" style="margin-top:12px">
+      <div class="viz-stat"><div class="v viz-mono" id="stSize" style="color:var(--role-memory)">–</div>
+        <div class="k" id="stSizeK">selected size</div></div>
+      <div class="viz-stat"><div class="v viz-mono" id="stShrink" style="color:var(--success-text)">–</div>
+        <div class="k">× smaller vs MHA</div></div>
+      <div class="viz-stat"><div class="v viz-mono" id="stKv">–</div>
+        <div class="k">n_kv_heads</div></div>
+    </div>
+    <p class="viz-sub" style="margin:6px 0 0" id="formula"></p>
+  </div>
+
+  <div class="viz-tip" id="tip"></div>
+
+<style>
+  .sld-grid { display:grid; grid-template-columns:1fr; gap:9px; }
+  .sld-grid label { display:grid; grid-template-columns:78px 1fr 62px; align-items:center;
+    gap:8px; font-size:12px; color:var(--text-secondary); }
+  .sld-grid label .val { font-family:var(--mono); font-size:12px; text-align:right; color:var(--text-primary); }
+  .sld-grid input[type=range]{ width:100%; }
+  #variantBtns .viz-btn.on { color:#fff; }
+  .bar-row { display:grid; grid-template-columns:120px 1fr 118px; align-items:center; gap:10px; margin:7px 0; }
+  .bar-name { font-size:12px; display:flex; align-items:center; gap:7px; }
+  .bar-track { position:relative; height:18px; background:var(--surface-2);
+    border:1px solid var(--border); border-radius:5px; overflow:hidden; }
+  .bar-fill { position:absolute; left:0; top:0; bottom:0; background:var(--role-memory);
+    border-radius:4px 0 0 4px; transition:width .45s cubic-bezier(.4,0,.2,1); }
+  .bar-fill.dim { opacity:.42; }
+  .bar-val { font-family:var(--mono); font-size:12px; text-align:right; color:var(--text-secondary); }
+  .wire path { fill:none; stroke-width:1.6; }
+  @keyframes drawLine { to { stroke-dashoffset:0; } }
+  .wire path.anim { stroke-dasharray:1; stroke-dashoffset:1; animation:drawLine .5s ease forwards; }
+</style>
+
+<script>
+(function(){
+  const D = Object.assign(
+    {layers:32,q_heads:32,head_dim:128,seq_len:8192,batch:8,gqa_groups:8,mla_latent:512},
+    window.VIZ_DATA||{});
+  const DT = 2; // fp16 bytes/element
+  const GiB = 1073741824;
+  const tip = document.getElementById('tip');
+
+  const VARIANTS = [
+    {id:'MHA', s:'--series-1', desc:'Multi-Head Attention — every query head owns its own K/V head (1:1). The full, largest cache.'},
+    {id:'GQA', s:'--series-2', desc:'Grouped-Query Attention — query heads are split into groups; each group shares one K/V head. Used by Llama-2/3.'},
+    {id:'MQA', s:'--series-3', desc:'Multi-Query Attention — ALL query heads share a single K/V head. Smallest head-based cache, some quality loss.'},
+    {id:'MLA', s:'--series-5', desc:'Multi-head Latent Attention (DeepSeek) — K/V is compressed into one low-rank latent vector per layer, decompressed on the fly.'},
+  ];
+  const seriesOf = id => VARIANTS.find(v=>v.id===id).s;
+  let variant = 'GQA';
+
+  // ---- current dimension state (from sliders) ----
+  const state = {...D};
+  function nkv(id){
+    if(id==='MHA') return state.q_heads;
+    if(id==='GQA') return Math.min(state.gqa_groups, state.q_heads);
+    if(id==='MQA') return 1;
+    return null; // MLA
+  }
+  function bytes(id){
+    if(id==='MLA') return state.layers*state.mla_latent*state.seq_len*state.batch*DT;
+    return 2*state.layers*nkv(id)*state.head_dim*state.seq_len*state.batch*DT;
+  }
+  function fmtGB(b){
+    const g=b/GiB;
+    if(g>=100) return g.toFixed(0)+' GB';
+    if(g>=10)  return g.toFixed(1)+' GB';
+    if(g>=1)   return g.toFixed(2)+' GB';
+    return (b/(1024*1024)).toFixed(0)+' MB';
+  }
+
+  // ---- variant buttons ----
+  const btnWrap = document.getElementById('variantBtns');
+  VARIANTS.forEach(v=>{
+    const b=document.createElement('button');
+    b.className='viz-btn'; b.dataset.id=v.id; b.role='tab';
+    b.innerHTML=`<i class="viz-swatch" style="background:var(${v.s})"></i> ${v.id}`;
+    b.style.display='inline-flex'; b.style.alignItems='center'; b.style.gap='6px';
+    b.onclick=()=>{ variant=v.id; render(true); };
+    btnWrap.appendChild(b);
+  });
+
+  // ---- sliders ----
+  const SLD = [
+    {k:'layers',   label:'layers',    min:1,   max:64,    step:1},
+    {k:'q_heads',  label:'query heads',min:1,  max:64,    step:1},
+    {k:'head_dim', label:'head_dim',  min:32,  max:256,   step:16},
+    {k:'seq_len',  label:'seq_len',   min:512, max:32768, step:512},
+    {k:'batch',    label:'batch',     min:1,   max:64,    step:1},
+    {k:'gqa_groups',label:'GQA groups',min:1,  max:64,    step:1},
+    {k:'mla_latent',label:'MLA latent',min:64, max:2048,  step:64},
+  ];
+  const sldWrap=document.getElementById('sliders');
+  const inputs={};
+  SLD.forEach(s=>{
+    const lab=document.createElement('label');
+    const v=state[s.k];
+    lab.innerHTML=`<span>${s.label}</span>`
+      +`<input type="range" id="s_${s.k}" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}">`
+      +`<span class="val" id="v_${s.k}"></span>`;
+    sldWrap.appendChild(lab);
+    inputs[s.k]=lab.querySelector('input');
+    inputs[s.k].oninput=()=>{
+      state[s.k]=+inputs[s.k].value;
+      if(s.k==='q_heads'){ // GQA groups can't exceed query heads
+        inputs.gqa_groups.max=state.q_heads;
+        if(state.gqa_groups>state.q_heads){ state.gqa_groups=state.q_heads; inputs.gqa_groups.value=state.q_heads; }
+      }
+      render(false);
+    };
+  });
+
+  // ---- wiring diagram ----
+  const svg=document.getElementById('wire');
+  const W=520, H=240, padX=26, topY=52, botY=180, qh=22, kh=26;
+  function drawWire(animate){
+    const q=state.q_heads;
+    const isMLA = variant==='MLA';
+    const k = isMLA ? 1 : nkv(variant);
+    const col = seriesOf(variant);
+    // query head positions
+    const qStep = q>1 ? (W-2*padX)/(q) : 0;
+    const qX = i => padX + qStep*(i+0.5);
+    const qW = Math.max(5, Math.min(18, qStep*0.62));
+    // kv positions
+    let kX, kW;
+    if(isMLA){ kW=Math.min(200, W-2*padX); kX=()=> (W)/2; }
+    else { const kStep=(W-2*padX)/(k); kX=j=> padX+kStep*(j+0.5); kW=Math.max(6, Math.min(26, kStep*0.6)); }
+    const kvOf = i => {
+      if(variant==='MHA') return i;
+      if(variant==='MQA') return 0;
+      // GQA
+      return Math.min(k-1, Math.floor(i*k/q));
+    };
+    let h='';
+    h+=`<text x="${padX}" y="24" style="font-size:11px;fill:var(--text-muted)">${q} query heads</text>`;
+    h+=`<text x="${padX}" y="${H-8}" style="font-size:11px;fill:var(--text-muted)">`
+      +(isMLA?`1 latent (rank ${state.mla_latent})`:`${k} K/V head${k>1?'s':''}`)+`</text>`;
+    // connecting lines (draw first, under boxes)
+    for(let i=0;i<q;i++){
+      const x1=qX(i), y1=topY+qh;
+      const j=kvOf(i);
+      const x2=isMLA? W/2 : kX(j), y2=botY;
+      const my=(y1+y2)/2;
+      const cls = animate ? 'anim' : '';
+      const delay = animate ? (i*(0.35/Math.max(1,q))).toFixed(3) : 0;
+      h+=`<path class="${cls}" pathLength="1" d="M${x1.toFixed(1)},${y1} C${x1.toFixed(1)},${my} ${x2.toFixed(1)},${my} ${x2.toFixed(1)},${y2}" `
+        +`stroke="var(${col})" stroke-opacity="0.5" style="animation-delay:${delay}s"></path>`;
+    }
+    // query head boxes
+    for(let i=0;i<q;i++){
+      const x=qX(i)-qW/2;
+      h+=`<g class="node" data-t="q" data-i="${i}"><rect x="${x.toFixed(1)}" y="${topY}" width="${qW.toFixed(1)}" height="${qh}" rx="4" `
+        +`fill="var(--surface-2)" stroke="var(--border)"></rect></g>`;
+    }
+    // kv boxes / latent
+    if(isMLA){
+      h+=`<g class="node" data-t="mla"><rect x="${(W/2-kW/2).toFixed(1)}" y="${botY}" width="${kW.toFixed(1)}" height="${kh}" rx="6" `
+        +`fill="var(${col})" fill-opacity="0.9" stroke="var(${col})"></rect>`
+        +`<text x="${W/2}" y="${botY+kh/2+4}" text-anchor="middle" style="font-size:11px;fill:#fff">latent d_c=${state.mla_latent}</text></g>`;
+    } else {
+      for(let j=0;j<k;j++){
+        const x=kX(j)-kW/2;
+        h+=`<g class="node" data-t="kv" data-i="${j}"><rect x="${x.toFixed(1)}" y="${botY}" width="${kW.toFixed(1)}" height="${kh}" rx="4" `
+          +`fill="var(${col})" fill-opacity="0.85" stroke="var(${col})"></rect></g>`;
+      }
+    }
+    svg.innerHTML=h;
+    // tooltips
+    svg.querySelectorAll('.node').forEach(g=>{
+      g.addEventListener('mousemove',e=>{
+        tip.style.opacity=1; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px';
+        const t=g.dataset.t;
+        tip.textContent = t==='q' ? `query head ${+g.dataset.i}`
+          : t==='mla' ? `low-rank K/V latent (shared by all ${q} query heads)`
+          : `K/V head ${+g.dataset.i} — serves ${variant==='MHA'?1:variant==='MQA'?q:Math.round(q/k)} query head(s)`;
+      });
+      g.addEventListener('mouseleave',()=>tip.style.opacity=0);
+    });
+  }
+
+  // ---- size bars ----
+  const barsWrap=document.getElementById('bars');
+  function drawBars(){
+    const mha=bytes('MHA');
+    let h='';
+    VARIANTS.forEach(v=>{
+      const b=bytes(v.id);
+      const pct=Math.max(1.5, b/mha*100);
+      const on = v.id===variant;
+      h+=`<div class="bar-row">`
+        +`<div class="bar-name"><i class="viz-swatch" style="background:var(${v.s})"></i>`
+        +`<b style="${on?'':'font-weight:500'}">${v.id}</b></div>`
+        +`<div class="bar-track"><div class="bar-fill ${on?'':'dim'}" style="width:${pct}%;background:var(${on?'--role-memory':v.s})"></div></div>`
+        +`<div class="bar-val">${fmtGB(b)} <span class="viz-muted">·${(mha/b).toFixed(mha/b>=10?0:1)}×</span></div>`
+        +`</div>`;
+    });
+    barsWrap.innerHTML=h;
+  }
+
+  // ---- master render ----
+  function render(animateWire){
+    SLD.forEach(s=>{ document.getElementById('v_'+s.k).textContent = state[s.k].toLocaleString(); });
+    document.querySelectorAll('#variantBtns .viz-btn').forEach(b=>{
+      const on=b.dataset.id===variant;
+      b.classList.toggle('on',on);
+      b.classList.toggle('viz-btn--primary',on);
+      if(on) b.style.background=`var(${seriesOf(variant)})`, b.style.borderColor=`var(${seriesOf(variant)})`;
+      else b.style.background='', b.style.borderColor='';
+    });
+    const vObj=VARIANTS.find(v=>v.id===variant);
+    document.getElementById('wireTitle').innerHTML=
+      `<span style="color:var(${vObj.s})">${variant}</span> — query→K/V wiring`;
+    document.getElementById('variantDesc').textContent=vObj.desc;
+    drawWire(animateWire);
+    drawBars();
+    const b=bytes(variant), mha=bytes('MHA');
+    document.getElementById('stSize').textContent=fmtGB(b);
+    document.getElementById('stShrink').textContent=(mha/b).toFixed(mha/b>=10?0:1)+'×';
+    document.getElementById('stKv').textContent = variant==='MLA' ? `latent ${state.mla_latent}` : nkv(variant);
+    document.getElementById('formula').innerHTML = variant==='MLA'
+      ? `<span class="viz-mono">bytes = layers · latent · seq · batch · 2 = `
+        +`${state.layers} · ${state.mla_latent} · ${state.seq_len.toLocaleString()} · ${state.batch} · 2 = ${fmtGB(b)}</span>`
+      : `<span class="viz-mono">bytes = 2 · layers · n_kv · head_dim · seq · batch · 2 = `
+        +`2 · ${state.layers} · ${nkv(variant)} · ${state.head_dim} · ${state.seq_len.toLocaleString()} · ${state.batch} · 2 = ${fmtGB(b)}</span>`;
+  }
+
+  window.addEventListener('resize',()=>render(false));
+  render(true);
+})();
+</script>

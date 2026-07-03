@@ -1,0 +1,192 @@
+<!-- causal_mask — the lower-triangular attention mask that makes the KV cache possible.
+     Contract: window.VIZ_DATA = { tokens: string[] }
+     Rows = query positions i, cols = key positions j. A query may attend only to
+     keys j <= i (lower triangle incl. diagonal). Because token i never attends to
+     future tokens, the K/V of past positions never change once computed — so they can
+     be cached. Hover a row to highlight its allowed keys; step through queries one at a
+     time. No external libs — reads roles from the injected theme. -->
+
+<div class="viz-root">
+  <p class="viz-title">Causal attention mask: why the past can be cached</p>
+  <p class="viz-sub">Query token <i>i</i> (a row) may attend only to keys <i>j ≤ i</i> — itself and everything
+    before it, never the future. That lower-triangular rule means a past token's key/value vectors are
+    <b>fixed forever</b> once computed, which is exactly what lets us cache them. Hover a row, or
+    <span class="viz-kbd">Step</span> through queries.</p>
+
+  <div class="viz-controls">
+    <button class="viz-btn viz-btn--primary" id="play">▶ Play</button>
+    <button class="viz-btn" id="step">Step ▸</button>
+    <button class="viz-btn" id="reset">⟲ Reset</button>
+    <span class="viz-readout" id="readout">hover any row</span>
+    <input type="range" id="scrub" min="-1" value="-1" style="flex:1;min-width:120px">
+  </div>
+
+  <div class="viz-legend">
+    <span><i class="viz-swatch" style="background:var(--role-cache)"></i>allowed — attends to key (j ≤ i)</span>
+    <span><i class="viz-swatch" id="maskChip" style="border:1px solid var(--border)"></i>masked — future key (j &gt; i)</span>
+    <span><i class="viz-swatch" style="background:transparent;border:2px solid var(--text-primary)"></i>focused query row</span>
+  </div>
+
+  <div class="viz-card" style="overflow-x:auto">
+    <svg id="grid" role="img" aria-label="N by N causal attention mask grid"></svg>
+  </div>
+
+  <div class="viz-stats">
+    <div class="viz-stat"><div class="v viz-mono" id="qtok">–</div>
+      <div class="k">focused query</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="nkeys" style="color:var(--role-cache)">–</div>
+      <div class="k">keys it attends to</div></div>
+    <div class="viz-stat"><div class="v viz-mono" id="nmask" style="color:var(--text-muted)">–</div>
+      <div class="k">keys masked out</div></div>
+  </div>
+
+  <p class="viz-sub" style="margin-top:10px">
+    Notice the triangle grows by exactly one cell per row: each new token attends to one more key (the
+    new one) while every earlier key/value is reused unchanged. That single new column per step is all a
+    KV cache ever has to compute.</p>
+
+  <div class="viz-tip" id="tip"></div>
+
+<script>
+(function () {
+  const D = window.VIZ_DATA || {};
+  const tokens = (D.tokens && D.tokens.length) ? D.tokens
+    : "The cat sat on the mat and it purred softly".split(" ");
+  const N = tokens.length;
+
+  const $ = (id) => document.getElementById(id);
+  const tip = $('tip'), svg = $('grid'), scrub = $('scrub');
+  scrub.max = N - 1;
+
+  // ---- geometry ----
+  const cell = N > 16 ? 24 : 34;                 // shrink cells for long sequences
+  const gap = 2;
+  const padL = 96, padT = 84, padR = 12, padB = 34;
+  const gridW = N * (cell + gap);
+  const W = padL + gridW + padR, H = padT + gridW + padB;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('width', W);
+  svg.style.maxWidth = W + 'px';
+  svg.style.width = '100%';
+
+  const short = (t) => t.length > 8 ? t.slice(0, 7) + '…' : t;
+  const cx = (j) => padL + j * (cell + gap);
+  const cy = (i) => padT + i * (cell + gap);
+
+  let activeQ = -1, timer = null, focusRow = -1;   // -1 = none selected (static triangle)
+
+  function render(focus) {
+    let s = '';
+
+    // hatch pattern for masked (future) cells — identity not by color alone
+    s += `<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" `
+      + `patternTransform="rotate(45)">`
+      + `<rect width="6" height="6" fill="var(--surface-2)"></rect>`
+      + `<line x1="0" y1="0" x2="0" y2="6" stroke="var(--baseline)" stroke-width="1.4"></line>`
+      + `</pattern></defs>`;
+
+    // ---- axis titles ----
+    s += `<text x="${padL + gridW / 2}" y="20" text-anchor="middle" `
+      + `style="font-size:11px;fill:var(--text-secondary);font-weight:650">key position j  (what is attended TO) →</text>`;
+    s += `<text transform="translate(18 ${padT + gridW / 2}) rotate(-90)" text-anchor="middle" `
+      + `style="font-size:11px;fill:var(--text-secondary);font-weight:650">↓ query position i (who is attending)</text>`;
+
+    // ---- column (key) labels, rotated ----
+    for (let j = 0; j < N; j++) {
+      const x = cx(j) + cell / 2;
+      s += `<text transform="translate(${x.toFixed(1)} ${padT - 6}) rotate(-45)" text-anchor="start" `
+        + `style="font-size:10px;fill:var(--text-muted)">${short(tokens[j])}</text>`;
+    }
+
+    // ---- cells ----
+    for (let i = 0; i < N; i++) {
+      const rowFocused = focus === i;
+      // row (query) label
+      const dim = (focus != null && focus >= 0 && !rowFocused) ? 0.4 : 1;
+      s += `<text x="${padL - 8}" y="${cy(i) + cell / 2 + 3}" text-anchor="end" `
+        + `style="font-size:10px;fill:var(--text-secondary);opacity:${dim}">${i}·${short(tokens[i])}</text>`;
+
+      for (let j = 0; j < N; j++) {
+        const allowed = j <= i;
+        const x = cx(j), y = cy(i);
+        let fill, op = 1, stroke = 'var(--surface-1)', sw = 1;
+        if (allowed) {
+          // sequential-blue "cache" role; diagonal (self) a touch stronger
+          fill = 'var(--role-cache)';
+          op = rowFocused ? 1 : (j === i ? 0.85 : 0.6);
+          if (focus != null && focus >= 0 && !rowFocused) op *= 0.35;
+        } else {
+          fill = 'url(#hatch)';
+          op = 1;
+        }
+        s += `<g class="cellg" data-i="${i}" data-j="${j}" data-allowed="${allowed}">`
+          + `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="4" `
+          + `fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}"></rect>`
+          + `</g>`;
+      }
+
+      // ---- focused-row outline ----
+      if (rowFocused) {
+        s += `<rect x="${cx(0) - 2}" y="${cy(i) - 2}" width="${gridW - gap + 4}" height="${cell + 4}" rx="6" `
+          + `fill="none" stroke="var(--text-primary)" stroke-width="2"></rect>`;
+      }
+    }
+
+    svg.innerHTML = s;
+    focusRow = (focus == null) ? -1 : focus;
+    highlight(focus);
+  }
+
+  // ---- stat readouts for a focused query ----
+  function highlight(focus) {
+    if (focus == null || focus < 0) {
+      $('qtok').textContent = '–'; $('nkeys').textContent = '–'; $('nmask').textContent = '–';
+      $('readout').textContent = 'hover any row, or press Step';
+      return;
+    }
+    $('qtok').textContent = `${focus}·${short(tokens[focus])}`;
+    $('nkeys').textContent = focus + 1;
+    $('nmask').textContent = N - focus - 1;
+    $('readout').textContent = `query “${tokens[focus]}” attends to ${focus + 1} key${focus ? 's' : ''}`;
+  }
+
+  // ---- step-through controls ----
+  function next() { if (activeQ < N - 1) { activeQ++; scrub.value = activeQ; render(activeQ); } else stop(); }
+  function stop() { if (timer) { clearInterval(timer); timer = null; $('play').textContent = '▶ Play'; } }
+  function play() {
+    if (timer) return stop();
+    if (activeQ >= N - 1) { activeQ = -1; }
+    $('play').textContent = '❚❚ Pause';
+    timer = setInterval(next, 600);
+  }
+  $('play').onclick  = play;
+  $('step').onclick  = () => { stop(); if (activeQ < N - 1) { activeQ++; } scrub.value = activeQ; render(activeQ); };
+  $('reset').onclick = () => { stop(); activeQ = -1; scrub.value = -1; render(-1); };
+  scrub.oninput = () => { stop(); activeQ = +scrub.value; render(activeQ); };
+  window.addEventListener('resize', () => render(activeQ));
+
+  // ---- hover via event delegation on the persistent SVG node ----
+  // (nodes are rebuilt on render, so we listen on the container, not each cell)
+  svg.style.cursor = 'pointer';
+  svg.addEventListener('mousemove', (e) => {
+    const g = e.target.closest && e.target.closest('.cellg');
+    if (!g) return;
+    const i = +g.dataset.i, j = +g.dataset.j, allowed = g.dataset.allowed === 'true';
+    tip.style.opacity = 1;
+    tip.style.left = (e.clientX + 12) + 'px';
+    tip.style.top = (e.clientY + 12) + 'px';
+    tip.textContent = allowed
+      ? `query “${tokens[i]}” (i=${i}) attends to key “${tokens[j]}” (j=${j})`
+      : `masked: “${tokens[i]}” (i=${i}) cannot see future key “${tokens[j]}” (j=${j})`;
+    // re-render to focus the hovered row (only when the row actually changes)
+    if (!timer && i !== focusRow) render(i);
+  });
+  svg.addEventListener('mouseleave', () => { tip.style.opacity = 0; if (!timer) render(activeQ); });
+
+  // mask chip in legend uses the hatch look via inline background
+  $('maskChip').style.background =
+    'repeating-linear-gradient(45deg, var(--surface-2) 0 3px, var(--baseline) 3px 4px)';
+
+  render(-1);
+})();
+</script>
