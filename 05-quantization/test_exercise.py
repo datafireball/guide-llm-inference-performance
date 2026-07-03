@@ -27,9 +27,12 @@ def test_grid_and_dtype(real_weight):
 
 
 def test_roundtrip_error_small(real_weight):
+    # Correct per-row int8 absmax lands at ~0.0097 on this matrix (that IS
+    # the quantization-noise floor: step/sqrt(12) vs the row RMS); a wrong
+    # scale or per-tensor scheme lands 10-40x higher.
     q, scale = quantize_absmax(real_weight)
     rel = (dequantize(q, scale) - real_weight).norm() / real_weight.norm()
-    assert rel < 0.005, f"int8 roundtrip rel error {rel:.4f} — scale wrong?"
+    assert rel < 0.012, f"int8 roundtrip rel error {rel:.4f} — scale wrong?"
 
 
 def test_per_row_beats_per_tensor(real_weight):
@@ -38,7 +41,9 @@ def test_per_row_beats_per_tensor(real_weight):
     w[0] *= 60.0
     q, scale = quantize_absmax(w)
     rest = (dequantize(q, scale)[1:] - w[1:]).norm() / w[1:].norm()
-    assert rest < 0.005, "an outlier in row 0 degraded OTHER rows -> " \
+    # Per-row scales: ~0.0096 (the outlier stays in its own row). One global
+    # scale: ~0.43 — a 44x degradation of every innocent row.
+    assert rest < 0.012, "an outlier in row 0 degraded OTHER rows -> " \
                          "you're using one global scale"
 
 
@@ -46,5 +51,8 @@ def test_matmul_error_grows_as_bits_shrink(real_weight):
     x = torch.randn(real_weight.shape[1], 64)
     e8 = quant_matmul_error(real_weight, x, 8)
     e4 = quant_matmul_error(real_weight, x, 4)
-    assert e8 < 0.01 < e4, f"expected e8 < 1% < e4, got {e8:.4f}, {e4:.4f}"
+    # Measured with a correct implementation: e8 ~ 0.0097, e4 ~ 0.167 —
+    # each bit removed roughly doubles the grid step, so 4 fewer bits
+    # costs ~16x the error.
+    assert e8 < 0.02 < e4, f"expected e8 < 2% < e4, got {e8:.4f}, {e4:.4f}"
     assert e4 < 0.2

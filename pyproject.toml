@@ -28,6 +28,11 @@ flash   = ["flash-attn"]                 # Module 4 (needs matching CUDA toolcha
 modal   = ["modal"]                      # remote A100/H100/multi-GPU runs
 viz     = ["playwright", "pillow", "imageio"]  # headless PNG/GIF posters for the viz components
 
+[tool.pytest.ini_options]
+# every module ships a test_exercise.py; importlib mode lets pytest collect
+# same-named test files from different module dirs in one run
+addopts = "--import-mode=importlib"
+
 [tool.uv]
 # We deliberately pin nothing tightly here — each module README notes any version
 # constraints that matter (e.g. flash-attn vs torch CUDA build).
