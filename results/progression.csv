@@ -20,3 +20,7 @@ module,label,throughput_tok_s,total_tok_s,ttft_ms,tpot_ms,itl_p50_ms,itl_p90_ms,
 05-quantization,quant-nf4,29.86,29.82,42.65,33.491,32.49,37.044,38.943,128,1,566.5,cuda,nf4,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
 07-batching-paged-vllm,vllm-gpt2,10468.1,10468.1,0.0,0.0,0.0,0.0,0.0,2256,32,0.0,cuda,auto,gpt2,1,NVIDIA GeForce RTX 3090,same 32-request mixed workload as bench_toy.py
 07-batching-paged-vllm,vllm-qwen2.5-1.5b,2922.5,2922.5,0.0,0.0,0.0,0.0,0.0,2256,32,0.0,cuda,auto,Qwen/Qwen2.5-1.5B-Instruct,1,NVIDIA GeForce RTX 3090,same 32-request mixed workload as bench_toy.py
+01-naive-baseline,naive-cpu,13.81,13.88,51.73,72.415,73.693,84.024,89.398,60,1,0.0,cpu,float32,gpt2,2,NVIDIA GeForce RTX 3090,full recompute every step
+02-kv-cache,kv-cache,36.01,35.45,54.36,27.768,27.764,29.47,31.595,60,1,0.0,cpu,float32,gpt2,2,NVIDIA GeForce RTX 3090,
+03-compile-cudagraphs,compile-cudagraphs,737.02,709.31,9.77,1.357,1.314,1.393,1.983,200,1,259.7,cuda,float32,gpt2,3,NVIDIA GeForce RTX 3090,
+05-quantization,quant-nf4,24.79,24.69,50.12,40.346,39.589,43.517,46.44,64,1,690.9,cuda,nf4,gpt2-large,2,NVIDIA GeForce RTX 3090,

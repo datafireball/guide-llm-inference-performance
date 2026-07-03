@@ -17,9 +17,15 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 
-# Benchmark artifacts we regenerate (keep the CSV, ignore images by default)
-/results/*.png
+# Benchmark artifacts: keep the CSV, machine constants, AND the progression
+# chart (it's the curriculum's headline artifact); traces are big — regenerate
+# them with 03a-profiling/profile_decode.py
+!/results/progression_throughput_tok_s.png
 /results/*.svg
+/results/traces/
+
+# vLLM's isolated env
+.venv-vllm/
 
 # Modal / secrets
 .env
@@ -27,3 +33,4 @@ __pycache__/
 
 # viz standalone smoke-test output (regenerated)
 /viz/out/
+.claude/

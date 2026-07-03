@@ -77,16 +77,17 @@ TAIL_MARKERS = ["## Original sources", "## Explain-it-back", "## Final self-chec
 # per-module definitions: dir, notebook name, viz + benchmark cells
 # --------------------------------------------------------------------------- #
 def workflow_cell(module_dir: str, exercise: str | None) -> dict:
-    steps = [f"1. **Predict** — fill in [`PREDICT.md`]({'' if exercise else ''}PREDICT.md) "
-             f"*before* running anything (roofline arithmetic first, experiments second)."]
+    steps = ["1. **Predict** — fill in [`PREDICT.md`](PREDICT.md) *before* running "
+             "anything: roofline arithmetic first, experiments second."]
     if exercise:
-        steps.append(f"2. **Implement** — `{exercise}` (skeleton with correctness tests: "
-                     f"`uv run pytest {module_dir}/test_exercise.py -q`). "
-                     f"Solutions live on the `solutions` branch — after a real attempt.")
-    steps.append(f"{len(steps) + 1}. **Measure** — run the benchmark below / "
-                 f"`{module_dir}/bench.py`, and reconcile measured vs predicted.")
-    steps.append(f"{len(steps) + 1}. **Explain** — answer Explain-it-back at the bottom; "
-                 f"check `ANSWERS.md` (solutions branch).")
+        steps.append(f"2. **Implement** — [`{exercise}`]({exercise}) "
+                     f"(correctness gates: `uv run pytest {module_dir}/test_exercise.py -q`). "
+                     f"Reference solutions + `ANSWERS.md` live on the `solutions` "
+                     f"branch — look only after a real attempt.")
+    steps.append(f"{len(steps) + 1}. **Measure** — the cells below / "
+                 f"`{module_dir}/bench.py`; reconcile measured vs predicted.")
+    steps.append(f"{len(steps) + 1}. **Explain** — Explain-it-back at the bottom; "
+                 f"check against `ANSWERS.md` on the `solutions` branch.")
     return md("### How to work this module\n\n" + "\n".join(steps))
 
 
@@ -158,6 +159,7 @@ def main():
           ])
 
     build("01-naive-baseline", "01_naive_baseline.ipynb",
+          exercise="exercise_naive.py", has_predict=True,
           viz_top=[
               ("qkv_attention", "Self-attention with REAL GPT-2 weights (the QKV explainer)",
                '# renders sample attention now; the benchmark section below swaps in real GPT-2 weights\n'
@@ -190,7 +192,39 @@ def main():
                'viz.show("autoregressive_recompute", data=trace)'),
           ])
 
+    build("01a-samplers", "01a_samplers.ipynb",
+          exercise="exercise_samplers.py",
+          viz_top=[],
+          bench_cells=[
+              "# Watch the five transforms reshape a REAL next-token distribution.\n"
+              "import torch\n"
+              "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+              "from transformers.generation.logits_process import (\n"
+              "    TopKLogitsWarper, TopPLogitsWarper, MinPLogitsWarper)\n"
+              "tok = AutoTokenizer.from_pretrained('distilgpt2')\n"
+              "m = AutoModelForCausalLM.from_pretrained('distilgpt2').eval()\n"
+              "ids = tok('The capital of France is', return_tensors='pt').input_ids\n"
+              "with torch.no_grad():\n"
+              "    logits = m(ids).logits[0, -1]\n"
+              "for name, warped in [\n"
+              "    ('raw', logits),\n"
+              "    ('T=0.7', logits / 0.7),\n"
+              "    ('top-k 10', TopKLogitsWarper(10)(None, logits[None].clone())[0]),\n"
+              "    ('top-p 0.9', TopPLogitsWarper(0.9)(None, logits[None].clone())[0]),\n"
+              "    ('min-p 0.1', MinPLogitsWarper(0.1)(None, logits[None].clone())[0]),\n"
+              "]:\n"
+              "    p = torch.softmax(warped, -1)\n"
+              "    kept = int((~warped.isinf()).sum())\n"
+              "    top = [tok.decode([i]) for i in p.topk(5).indices]\n"
+              "    print(f'{name:10s} kept {kept:6d} tokens  p(top1)={p.max():.3f}  top5={top}')",
+
+              "# What sampling COSTS at decode speed (after implementing the exercise,\n"
+              "# or on the solutions branch):\n"
+              "# !uv run python 01a-samplers/bench.py",
+          ])
+
     build("02-kv-cache", "02_kv_cache.ipynb",
+          exercise="exercise_kv_cache.py", has_predict=True,
           viz_top=[
               ("kv_cache_fill", "KV cache fill — naive recompute vs cached, step by step",
                'viz.show("kv_cache_fill")'),
@@ -216,29 +250,49 @@ def main():
           ])
 
     build("03-compile-cudagraphs", "03_compile.ipynb",
+          exercise="exercise_static_cache.py", has_predict=True,
           viz_top=[("kernel_timeline", "Eager (many tiny kernels + launch gaps) vs compiled (fused)",
                     'viz.show("kernel_timeline")')],
           bench_cells=[
+              "# The gpt-fast recipe: StaticCache + torch.compile(fullgraph) + CUDA graphs.\n"
+              "# Measured on the 3090: 140 (eager) -> 251 (compile) -> 728 tok/s (graphs).\n"
               "import torch\n"
               "from bench.harness import benchmark_generate, log_result\n"
-              "from bench.models import load_hf_model, kv_cache_generate, as_step\n"
-              'dev = "cuda" if torch.cuda.is_available() else "cpu"\n'
-              'model, tok, device = load_hf_model("gpt2", device=dev)\n'
-              'ids = tok("In the beginning, the universe was", return_tensors="pt").input_ids.to(device)\n'
-              'eager = benchmark_generate(as_step(kv_cache_generate, model, ids, 60),\n'
-              '        label="kv-cache-eager", module="03-compile-cudagraphs", device=device, model="gpt2", iters=2)\n'
-              "print(eager.pretty()); log_result(eager)\n"
-              'print("\\nCompiling (first call is slow; harness warms up)...")\n'
-              "compiled = torch.compile(model)\n"
-              'comp = benchmark_generate(as_step(kv_cache_generate, compiled, ids, 60),\n'
-              '        label="kv-cache-compiled", module="03-compile-cudagraphs", device=device, model="gpt2",\n'
-              '        warmup=2, iters=2)\n'
-              'print(comp.pretty()); log_result(comp)\n'
-              'print(f"\\ncompile speedup: {comp.throughput_tok_s / eager.throughput_tok_s:.2f}x '
-              '(largest on small models / GPU)")',
+              "from bench.models import load_hf_model, kv_cache_generate, compiled_static_generate, as_step\n"
+              "if not torch.cuda.is_available():\n"
+              "    print('This module is the GPU-overhead story — run it on the 3090.')\n"
+              "else:\n"
+              '    model, tok, device = load_hf_model("gpt2", device="cuda")\n'
+              '    ids = tok("In the beginning, the universe was", return_tensors="pt").input_ids.to(device)\n'
+              "    eager = benchmark_generate(as_step(kv_cache_generate, model, ids, 200),\n"
+              "            label=\"kv-cache-eager\", module=\"03-compile-cudagraphs\", device=device, model=\"gpt2\", iters=2)\n"
+              "    print(eager.pretty())\n"
+              "    print('\\nCompiling + capturing CUDA graphs (first call pays ~1-2 min)...')\n"
+              "    def gen(m, i, n):\n"
+              "        return compiled_static_generate(m, i, n, mode='reduce-overhead')\n"
+              "    graphs = benchmark_generate(as_step(gen, model, ids, 200),\n"
+              "            label=\"compile-cudagraphs\", module=\"03-compile-cudagraphs\", device=device,\n"
+              "            model=\"gpt2\", warmup=2, iters=3)\n"
+              "    print(graphs.pretty()); log_result(graphs)\n"
+              "    print(f'\\nCUDA-graphs speedup over eager: {graphs.throughput_tok_s / eager.throughput_tok_s:.2f}x')\n"
+              "    print('Note the ITL p99 collapse too — graphs tighten the DISTRIBUTION.')",
+          ])
+
+    build("03a-profiling", "03a_profiling.ipynb",
+          has_predict=False,
+          viz_top=[("kernel_timeline", "What you're about to see in your own traces",
+                    'viz.show("kernel_timeline")')],
+          bench_cells=[
+              "# Record real Chrome traces of naive / kv-cache / CUDA-graph decode:\n"
+              "import torch\n"
+              "if torch.cuda.is_available():\n"
+              "    %run 03a-profiling/profile_decode.py\n"
+              "else:\n"
+              "    print('Traces need the GPU. Then open https://ui.perfetto.dev')",
           ])
 
     build("04-flash-attention", "04_flash_attention.ipynb",
+          has_predict=True,
           viz_top=[("flash_tiling", "Naive O(n²) HBM matrix vs FlashAttention O(n) tiling + online softmax",
                     'viz.show("flash_tiling")')],
           bench_cells=[
@@ -265,7 +319,19 @@ def main():
               "        print(f'seq={S:5d}  math {m:7.2f} ms  flash {fl:7.2f} ms  speedup {m/fl:5.2f}x')",
           ])
 
+    build("04a-triton", "04a_triton.ipynb",
+          exercise="exercise_triton.py",
+          viz_top=[("flash_tiling", "The tiling you are about to implement",
+                    'viz.show("flash_tiling")')],
+          bench_cells=[
+              "# Gate the reference kernels (REF=1), then YOUR kernels once implemented:\n"
+              "!REF=1 uv run python -m pytest 04a-triton/test_triton.py -q",
+              "# Your afternoon Triton kernel vs Dao's hand-tuned CUDA vs naive math:\n"
+              "!uv run python 04a-triton/bench.py",
+          ])
+
     build("05-quantization", "05_quantization.ipynb",
+          exercise="exercise_quant.py", has_predict=True,
           viz_top=[("bitwidth", "fp16 → int8 → int4: rounding, outliers, shrinking memory, rising tok/s ceiling",
                     'viz.show("bitwidth")')],
           bench_cells=[
@@ -276,7 +342,7 @@ def main():
               "from bench.models import kv_cache_generate, as_step\n"
               "try:\n"
               "    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\n"
-              "    MODEL = 'meta-llama/Llama-3.2-1B'  # or any >=1B model you have access to\n"
+              "    MODEL = 'gpt2-large'  # or any >=1B model you have access to (Llama-3.2-1B is gated)\n"
               "    tok = AutoTokenizer.from_pretrained(MODEL)\n"
               "    ids = tok('In the beginning, the universe was', return_tensors='pt').input_ids.to('cuda')\n"
               "    qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',\n"
@@ -291,6 +357,7 @@ def main():
           ])
 
     build("06-attention-variants", "06_attention_variants.ipynb",
+          exercise="exercise_gqa.py", has_predict=True,
           viz_top=[("head_sharing", "MHA → GQA → MQA → MLA: shrink the KV cache (sliders wired to the real formula)",
                     'viz.show("head_sharing")')],
           bench_cells=[
@@ -310,6 +377,7 @@ def main():
           ])
 
     build("07-batching-paged-vllm", "07_batching_paged.ipynb",
+          has_predict=True,
           viz_top=[
               ("continuous_batching", "Static batching (idle gaps) vs continuous batching (slots always full)",
                'viz.show("continuous_batching")'),
@@ -317,6 +385,21 @@ def main():
                'viz.show("paged_attention")'),
           ],
           bench_cells=[
+              "# THE ENGINE YOU CAN READ: toy_engine/ is a working paged-KV + continuous-\n"
+              "# batching engine in ~400 lines (from-scratch GPT-2 verified vs HF, block\n"
+              "# allocator, per-step admission). Same kernels, three policies:\n"
+              "#   sequential 102 -> static-8 195 -> continuous-16 219 total tok/s,\n"
+              "#   TTFT p50 10.1s -> 1.1s  (measured on the 3090; your run below)\n"
+              "!uv run python 07-batching-paged-vllm/bench_toy.py",
+
+              "# The real thing on the IDENTICAL workload (isolated vllm env):\n"
+              "#   .venv-vllm/bin/python 07-batching-paged-vllm/bench_vllm.py\n"
+              "# measured: vllm-gpt2 10,468 total tok/s (48x the toy engine — attribute\n"
+              "# the gap: fused paged-attention kernel, CUDA graphs, C++ scheduler)\n"
+              "print(open('results/progression.csv').read().split(chr(10))[0])\n"
+              "import pandas as pd\n"
+              "df = pd.read_csv('results/progression.csv')\n"
+              "print(df[df.module == '07-batching-paged-vllm'][['label','total_tok_s','notes']].to_string())",
               "# vLLM serving throughput scales with concurrency (continuous batching + PagedAttention).\n"
               "# Install + serve in a terminal, then run the client cell:\n"
               "#   uv pip install -e '.[serving]'\n"
@@ -341,6 +424,7 @@ def main():
           ])
 
     build("08-speculative-decoding", "08_speculative_decoding.ipynb",
+          exercise="exercise_spec.py", has_predict=True,
           viz_top=[("spec_decode", "Draft proposes k tokens; target verifies in one pass; accept/reject",
                     'viz.show("spec_decode")')],
           bench_cells=[
@@ -388,6 +472,13 @@ def main():
                     '# renders the sample arc now; the cell below loads YOUR results/progression.csv\n'
                     'viz.show("progression_dashboard")')],
           bench_cells=[
+              "# THE DELIVERABLE: ship nano-vllm (your engine behind streaming HTTP), then\n"
+              "# pass the load test and write PERF_REPORT.md (see capstone/README.md):\n"
+              "#   uv run python capstone/nano_vllm_server.py      # terminal 1\n"
+              "#   uv run python capstone/load_test.py             # terminal 2\n"
+              "# Reference run on the 3090: 212.6 tok/s @ 16 clients, TTFT p99 884 ms — PASS\n"
+              "print('nano-vllm: see capstone/README.md for targets + the perf-report assignment')",
+
               "# Build the dashboard from every row you logged across the modules.\n"
               "import pandas as pd, pathlib\n"
               "csv = pathlib.Path('results/progression.csv')\n"
