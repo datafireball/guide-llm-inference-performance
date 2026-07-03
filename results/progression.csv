@@ -1,0 +1,9 @@
+module,label,throughput_tok_s,total_tok_s,ttft_ms,tpot_ms,itl_p50_ms,itl_p90_ms,itl_p99_ms,new_tokens,batch_size,peak_mem_mb,device,dtype,model,iters,hardware,notes
+01-naive-baseline,naive,9.23,9.25,65.75,108.324,111.949,146.707,161.633,200,1,0.0,cpu,float32,gpt2,3,NVIDIA GeForce RTX 3090,"full recompute each step, 200 new tokens"
+02-kv-cache,kv-cache,34.93,34.64,75.1,28.632,28.669,30.763,32.879,200,1,0.0,cpu,float32,gpt2,3,NVIDIA GeForce RTX 3090,"prefill once + 1-token forwards, 200 new tokens"
+01-naive-baseline,naive,132.99,133.04,7.11,7.52,7.326,8.212,9.664,200,1,292.1,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,"full recompute each step, 200 new tokens"
+02-kv-cache,kv-cache,138.87,138.79,7.57,7.201,7.094,7.624,10.193,200,1,259.5,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,"prefill once + 1-token forwards, 200 new tokens"
+03-compile-cudagraphs,kv-cache-eager,140.32,140.29,7.78,7.126,7.114,7.324,8.387,200,1,259.5,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,reference point from Module 2
+03-compile-cudagraphs,compile-default,251.03,249.4,10.18,3.984,3.988,4.392,5.894,200,1,334.3,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + torch.compile(fullgraph)
+03-compile-cudagraphs,compile-default,231.73,229.7,11.94,4.315,4.198,5.242,6.25,200,1,334.3,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + torch.compile(fullgraph)
+03-compile-cudagraphs,compile-cudagraphs,727.65,701.72,11.53,1.374,1.327,1.446,1.972,200,1,267.7,cuda,float16,gpt2,3,NVIDIA GeForce RTX 3090,StaticCache + reduce-overhead (CUDA graphs)

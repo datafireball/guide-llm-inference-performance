@@ -98,6 +98,83 @@ def kv_cache_generate(model, prompt_ids, new_tokens: int) -> dict:
             "token_times_s": token_times, "n_prompt": prompt_ids.shape[1]}
 
 
+def compiled_static_generate(model, prompt_ids, new_tokens: int,
+                             mode: str = "reduce-overhead",
+                             _compiled_cache: dict = {}) -> dict:
+    """gpt-fast pattern: STATIC KV cache + torch.compile'd one-token decode step.
+
+    Why static: torch.compile (and CUDA graphs under mode="reduce-overhead")
+    want fixed shapes and stable memory addresses. A DynamicCache grows every
+    step -> recompiles/graph breaks. StaticCache pre-allocates max_cache_len
+    and writes in place, so the whole decode step becomes ONE captured graph
+    replayed per token — kernel-launch overhead (the decode bottleneck for
+    small models on fast GPUs) collapses.
+
+    The compiled step is memoized per (model, mode) so benchmark warmup pays
+    compilation once and timed iterations replay the graph.
+    """
+    import torch
+    from transformers import StaticCache
+
+    device = prompt_ids.device
+    dtype = next(model.parameters()).dtype
+    max_len = prompt_ids.shape[1] + new_tokens + 1
+
+    key = (id(model), mode)
+    if key not in _compiled_cache:
+        def decode_one(tokens, cache, cache_position):
+            out = model(tokens, past_key_values=cache,
+                        cache_position=cache_position, use_cache=True)
+            return out.logits[:, -1, :].argmax(-1, keepdim=True)
+        _compiled_cache[key] = torch.compile(decode_one, mode=mode, fullgraph=True)
+    step_fn = _compiled_cache[key]
+
+    # The cache must be the SAME tensors across calls: CUDA graph replay bakes
+    # in memory addresses, so a fresh cache per run would force re-capture.
+    # We reuse one StaticCache per (model, mode) and reset it between runs.
+    cache_key = ("cache", id(model), mode, max_len)
+    if cache_key not in _compiled_cache:
+        _compiled_cache[cache_key] = StaticCache(
+            config=model.config, max_batch_size=1, max_cache_len=max_len,
+            device=device, dtype=dtype)
+
+    with torch.no_grad():
+        cache = _compiled_cache[cache_key]
+        cache.reset()
+        token_times: list[float] = []
+        t0 = time.perf_counter()
+        # prefill eagerly (one shot, compute-bound; compiling it buys little)
+        cache_position = torch.arange(prompt_ids.shape[1], device=device)
+        out = model(prompt_ids, past_key_values=cache,
+                    cache_position=cache_position, use_cache=True)
+        nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
+        _cuda_sync_if_needed(nxt)
+        ttft = time.perf_counter() - t0
+
+        ids = [prompt_ids, nxt]
+        pos = torch.tensor([prompt_ids.shape[1]], device=device)
+        prev = time.perf_counter()
+        for _ in range(new_tokens - 1):
+            # Under reduce-overhead the step's output lives in a CUDA-graph
+            # buffer that the NEXT replay overwrites — and we feed that output
+            # back in as input. mark_step_begin tells the graph pool a new
+            # iteration started; .clone() moves the 1-token output out of
+            # graph-owned memory. Without these: RuntimeError (overwritten
+            # tensor) or silent garbage. This is the sharp edge of CUDA graphs.
+            if nxt.is_cuda:
+                torch.compiler.cudagraph_mark_step_begin()
+            nxt = step_fn(nxt, cache, pos).clone()
+            pos = pos + 1
+            ids.append(nxt)
+            _cuda_sync_if_needed(nxt)
+            now = time.perf_counter()
+            token_times.append(now - prev)
+            prev = now
+        seq = torch.cat(ids, dim=1)
+    return {"ids": seq, "new_tokens": new_tokens, "ttft_s": ttft,
+            "token_times_s": token_times, "n_prompt": prompt_ids.shape[1]}
+
+
 def speculative_generate(draft, target, tok, prompt_ids, k: int = 4,
                          new_tokens: int = 96) -> dict:
     """Greedy speculative decoding. Returns per-round accept counts for the viz."""

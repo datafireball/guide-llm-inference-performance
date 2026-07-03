@@ -13,6 +13,7 @@ dependencies = [
     "safetensors",
     "pandas",
     "rich",           # nicer console tables for the harness
+    "pytest",         # the exercises are gated by correctness tests
     "jupyterlab",     # the notebook-first experience
     "notebook",
     "ipykernel",
