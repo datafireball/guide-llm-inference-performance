@@ -18,3 +18,5 @@ module,label,throughput_tok_s,total_tok_s,ttft_ms,tpot_ms,itl_p50_ms,itl_p90_ms,
 05-quantization,quant-fp16,46.6,46.57,23.23,21.461,21.522,22.337,23.283,128,1,1509.2,cuda,fp16,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
 05-quantization,quant-int8,11.26,11.23,122.09,88.782,89.711,99.948,104.835,128,1,836.8,cuda,int8,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
 05-quantization,quant-nf4,29.86,29.82,42.65,33.491,32.49,37.044,38.943,128,1,566.5,cuda,nf4,gpt2-large,3,NVIDIA GeForce RTX 3090,"bnb weight-only quant, kv-cache decode"
+07-batching-paged-vllm,vllm-gpt2,10468.1,10468.1,0.0,0.0,0.0,0.0,0.0,2256,32,0.0,cuda,auto,gpt2,1,NVIDIA GeForce RTX 3090,same 32-request mixed workload as bench_toy.py
+07-batching-paged-vllm,vllm-qwen2.5-1.5b,2922.5,2922.5,0.0,0.0,0.0,0.0,0.0,2256,32,0.0,cuda,auto,Qwen/Qwen2.5-1.5B-Instruct,1,NVIDIA GeForce RTX 3090,same 32-request mixed workload as bench_toy.py

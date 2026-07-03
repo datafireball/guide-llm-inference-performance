@@ -76,13 +76,31 @@ TAIL_MARKERS = ["## Original sources", "## Explain-it-back", "## Final self-chec
 # --------------------------------------------------------------------------- #
 # per-module definitions: dir, notebook name, viz + benchmark cells
 # --------------------------------------------------------------------------- #
+def workflow_cell(module_dir: str, exercise: str | None) -> dict:
+    steps = [f"1. **Predict** — fill in [`PREDICT.md`]({'' if exercise else ''}PREDICT.md) "
+             f"*before* running anything (roofline arithmetic first, experiments second)."]
+    if exercise:
+        steps.append(f"2. **Implement** — `{exercise}` (skeleton with correctness tests: "
+                     f"`uv run pytest {module_dir}/test_exercise.py -q`). "
+                     f"Solutions live on the `solutions` branch — after a real attempt.")
+    steps.append(f"{len(steps) + 1}. **Measure** — run the benchmark below / "
+                 f"`{module_dir}/bench.py`, and reconcile measured vs predicted.")
+    steps.append(f"{len(steps) + 1}. **Explain** — answer Explain-it-back at the bottom; "
+                 f"check `ANSWERS.md` (solutions branch).")
+    return md("### How to work this module\n\n" + "\n".join(steps))
+
+
 def build(module_dir: str, nb: str, viz_top: list, bench_cells: list,
-          viz_bottom: list = None, run_markers=None, tail_markers=None):
+          viz_bottom: list = None, run_markers=None, tail_markers=None,
+          exercise: str | None = None, has_predict: bool = False):
     d = ROOT / module_dir
     readme = (d / "README.md").read_text() if (d / "README.md").exists() else f"# {module_dir}"
     intro, tail = split_readme(readme, run_markers or RUN_MARKERS, tail_markers or TAIL_MARKERS)
 
-    cells = [md(intro), SETUP]
+    cells = [md(intro)]
+    if has_predict or exercise:
+        cells.append(workflow_cell(module_dir, exercise))
+    cells.append(SETUP)
     if viz_top:
         cells.append(md("## Visualize the concept"))
         for comp, cap, showcode in viz_top:
