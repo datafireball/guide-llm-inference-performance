@@ -36,22 +36,39 @@ def load_hf_model(name: str = "gpt2", device: str = "cpu", dtype: str = "auto"):
 # --------------------------------------------------------------------------- #
 # Generators — each returns dict(new_tokens, ttft_s, ids, ...) and is timeable
 # --------------------------------------------------------------------------- #
+def _cuda_sync_if_needed(t) -> None:
+    """Sync before reading the clock when the tensor lives on CUDA — otherwise we
+    time kernel *launches*, not kernels. Costs a little pipelining; per-token
+    timing is only honest with it."""
+    import torch
+
+    if t.is_cuda:
+        torch.cuda.synchronize()
+
+
 def naive_generate(model, prompt_ids, new_tokens: int) -> dict:
     """NAIVE: re-feed the whole growing sequence each step (use_cache=False)."""
     import torch
 
     with torch.no_grad():
         seq = prompt_ids.clone()
+        token_times: list[float] = []
         t0 = time.perf_counter()
         ttft = 0.0
+        prev = t0
         for i in range(new_tokens):
             out = model(seq, use_cache=False)
             nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
             seq = torch.cat([seq, nxt], dim=1)
+            _cuda_sync_if_needed(seq)
+            now = time.perf_counter()
             if i == 0:
-                ttft = time.perf_counter() - t0
+                ttft = now - t0
+            else:
+                token_times.append(now - prev)
+            prev = now
     return {"ids": seq, "new_tokens": new_tokens, "ttft_s": ttft,
-            "n_prompt": prompt_ids.shape[1]}
+            "token_times_s": token_times, "n_prompt": prompt_ids.shape[1]}
 
 
 def kv_cache_generate(model, prompt_ids, new_tokens: int) -> dict:
@@ -63,15 +80,22 @@ def kv_cache_generate(model, prompt_ids, new_tokens: int) -> dict:
         out = model(prompt_ids, use_cache=True)
         past = out.past_key_values
         nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
+        _cuda_sync_if_needed(nxt)
         ttft = time.perf_counter() - t0
         ids = [prompt_ids, nxt]
+        token_times: list[float] = []
+        prev = time.perf_counter()
         for _ in range(new_tokens - 1):
             out = model(nxt, past_key_values=past, use_cache=True)
             past, nxt = out.past_key_values, out.logits[:, -1, :].argmax(-1, keepdim=True)
             ids.append(nxt)
+            _cuda_sync_if_needed(nxt)
+            now = time.perf_counter()
+            token_times.append(now - prev)
+            prev = now
         seq = torch.cat(ids, dim=1)
     return {"ids": seq, "new_tokens": new_tokens, "ttft_s": ttft,
-            "n_prompt": prompt_ids.shape[1]}
+            "token_times_s": token_times, "n_prompt": prompt_ids.shape[1]}
 
 
 def speculative_generate(draft, target, tok, prompt_ids, k: int = 4,
@@ -141,10 +165,12 @@ def best_of_n(model, tok, prompt_ids, n_list, new_tokens: int = 48,
 # Harness bridge — wrap a generator as a step-fn for bench.harness
 # --------------------------------------------------------------------------- #
 def as_step(generator: Callable, model, prompt_ids, new_tokens: int):
-    """Return a () -> (n_prompt, n_new, ttft_s) step-fn for benchmark_generate()."""
+    """Return a step-fn for benchmark_generate(). Passes per-token latencies
+    through when the generator records them, unlocking ITL percentiles."""
     def step():
         r = generator(model, prompt_ids, new_tokens)
-        return r["n_prompt"], r["new_tokens"], r["ttft_s"]
+        return (r["n_prompt"], r["new_tokens"], r["ttft_s"],
+                r.get("token_times_s", []))
     return step
 
 

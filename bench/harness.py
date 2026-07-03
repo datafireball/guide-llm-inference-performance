@@ -16,6 +16,9 @@ Metrics captured (see the curriculum's Module 0 for definitions)
     throughput_tok_s : decode tokens / decode seconds   (the headline "tok/s")
     ttft_ms          : time to first token (prefill-dominated)
     tpot_ms          : time per output token = mean inter-token latency
+    itl_p50/p90/p99  : inter-token latency percentiles — the tail matters because
+                       serving SLOs are written against p99, not the mean; only
+                       populated when the step fn reports per-token times
     total_tok_s      : total new tokens / total wall time (matters for batching)
     peak_mem_mb      : peak allocated GPU memory during the run (CUDA only)
 
@@ -73,6 +76,9 @@ class BenchResult:
     tpot_ms: float              # mean time per output token
     total_tok_s: float          # all new tokens / total wall time
     new_tokens: int             # new tokens generated per iteration
+    itl_p50_ms: float = 0.0     # inter-token latency percentiles; 0 = not measured
+    itl_p90_ms: float = 0.0
+    itl_p99_ms: float = 0.0
     batch_size: int = 1
     peak_mem_mb: float = 0.0
     device: str = "cpu"
@@ -90,6 +96,9 @@ class BenchResult:
             f"  total      : {self.total_tok_s:8.1f} tok/s   (incl. prefill, x{self.batch_size} batch)\n"
             f"  TTFT       : {self.ttft_ms:8.1f} ms\n"
             f"  TPOT       : {self.tpot_ms:8.2f} ms/tok\n"
+            + (f"  ITL p50/p90/p99 : {self.itl_p50_ms:.2f} / {self.itl_p90_ms:.2f}"
+               f" / {self.itl_p99_ms:.2f} ms\n" if self.itl_p99_ms else "")
+            +
             f"  peak mem   : {self.peak_mem_mb:8.1f} MB\n"
             f"  device     : {self.device} · {self.dtype} · {self.model or 'n/a'}"
         )
@@ -132,13 +141,29 @@ def _peak_mem_mb() -> float:
 # --------------------------------------------------------------------------- #
 # Core benchmark
 # --------------------------------------------------------------------------- #
-StepFn = Callable[[], "tuple[int, int, float]"]
-"""A step function runs one full generation and returns:
+StepFn = Callable[[], "tuple"]
+"""A step function runs one full generation and returns either
        (num_prompt_tokens, num_new_tokens, first_token_seconds)
-`first_token_seconds` is wall time from call start until the first new token was
-produced (i.e. the prefill / TTFT). If your backend can't isolate that, return the
-total time and set ttft accordingly — just be consistent across compared runs.
+or, to unlock tail-latency percentiles,
+       (num_prompt_tokens, num_new_tokens, first_token_seconds, token_times_s)
+where `token_times_s` is a list of per-decode-token latencies in seconds (one
+entry per token after the first). `first_token_seconds` is wall time from call
+start until the first new token was produced (i.e. the prefill / TTFT). If your
+backend can't isolate that, return the total time and set ttft accordingly —
+just be consistent across compared runs.
 """
+
+
+def _percentile(sorted_vals: "list[float]", q: float) -> float:
+    """Linear-interpolated percentile of an already-sorted list (q in [0, 100])."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (q / 100.0) * (len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
 
 
 def benchmark_generate(
@@ -168,15 +193,20 @@ def benchmark_generate(
     per_iter_total_s: list[float] = []
     per_iter_ttft_s: list[float] = []
     per_iter_decode_s: list[float] = []
+    all_token_times_s: list[float] = []   # pooled across iters -> percentiles
     n_new = 0
     n_prompt = 0
 
     for _ in range(iters):
         _sync()
         t0 = time.perf_counter()
-        n_prompt, n_new, ttft_s = step()
+        ret = step()
         _sync()
         total_s = time.perf_counter() - t0
+
+        n_prompt, n_new, ttft_s = ret[0], ret[1], ret[2]
+        if len(ret) > 3 and ret[3]:
+            all_token_times_s.extend(ret[3])
 
         per_iter_total_s.append(total_s)
         per_iter_ttft_s.append(ttft_s)
@@ -195,12 +225,20 @@ def benchmark_generate(
     total_throughput = total_tokens / total_s
     tpot_ms = (decode_s / max(n_new - 1, 1)) * 1000.0
 
+    itl = sorted(all_token_times_s)
+    itl_p50 = _percentile(itl, 50) * 1000.0
+    itl_p90 = _percentile(itl, 90) * 1000.0
+    itl_p99 = _percentile(itl, 99) * 1000.0
+
     return BenchResult(
         module=module,
         label=label,
         throughput_tok_s=round(throughput, 2),
         ttft_ms=round(ttft_s * 1000.0, 2),
         tpot_ms=round(tpot_ms, 3),
+        itl_p50_ms=round(itl_p50, 3),
+        itl_p90_ms=round(itl_p90, 3),
+        itl_p99_ms=round(itl_p99, 3),
         total_tok_s=round(total_throughput, 2),
         new_tokens=n_new,
         batch_size=batch_size,
@@ -218,6 +256,7 @@ def benchmark_generate(
 # --------------------------------------------------------------------------- #
 _FIELDS = [
     "module", "label", "throughput_tok_s", "total_tok_s", "ttft_ms", "tpot_ms",
+    "itl_p50_ms", "itl_p90_ms", "itl_p99_ms",
     "new_tokens", "batch_size", "peak_mem_mb", "device", "dtype", "model",
     "iters", "hardware", "notes",
 ]
@@ -247,15 +286,19 @@ def log_result(res: BenchResult, csv_path: Optional[Path] = None) -> Path:
 # It sleeps to simulate prefill + decode, proving the plumbing end-to-end.
 # --------------------------------------------------------------------------- #
 if __name__ == "__main__":
-    def fake_step() -> "tuple[int, int, float]":
+    def fake_step() -> "tuple[int, int, float, list[float]]":
         prompt_tokens, new_tokens = 16, 32
         prefill_s = 0.02
         per_token_s = 0.004
         time.sleep(prefill_s)          # simulate prefill
         first = prefill_s
-        for _ in range(new_tokens - 1):
-            time.sleep(per_token_s)    # simulate decode step
-        return prompt_tokens, new_tokens, first
+        token_times = []
+        for i in range(new_tokens - 1):
+            # every 8th token is a simulated straggler so p99 > p50 in the output
+            dt = per_token_s * (3.0 if i % 8 == 7 else 1.0)
+            time.sleep(dt)             # simulate decode step
+            token_times.append(dt)
+        return prompt_tokens, new_tokens, first, token_times
 
     print("Running harness self-test with a fake backend (no model needed)...\n")
     res = benchmark_generate(
