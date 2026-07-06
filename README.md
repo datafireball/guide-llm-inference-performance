@@ -71,6 +71,8 @@ Stay on `master` until you've genuinely attempted each one.
 ## How to use this repo
 
 ```bash
+git clone https://github.com/datafireball/guide-llm-inference-performance.git
+cd guide-llm-inference-performance
 uv venv && uv pip install -e .            # torch CUDA, transformers, pytest, ...
 uv run python 00-foundations/bench.py     # measure YOUR machine's constants first
 
@@ -125,3 +127,8 @@ tokens (batching).
 `opus48-baseline` tag = the original scaffold (built by Claude Opus 4.8).
 Everything after it — measurements, engine, exercises, new modules — is the
 Claude Fable 5 build. `git log` tells the story commit by commit.
+
+## License
+
+[MIT](LICENSE). Measured numbers are from one specific machine (RTX 3090,
+WSL2) — clone it and put your own numbers on the ladder.

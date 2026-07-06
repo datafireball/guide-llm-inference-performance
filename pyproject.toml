@@ -1,7 +1,8 @@
 [project]
-name = "inference-performance"
+name = "guide-llm-inference-performance"
 version = "0.1.0"
 description = "A hands-on curriculum for LLM inference performance — watch tokens/sec climb technique by technique."
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4",
